@@ -32,6 +32,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include "util/compiler.h"
 
 #ifdef _GAMING_XBOX
 #define strdup _strdup

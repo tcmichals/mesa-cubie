@@ -35,6 +35,17 @@
 
 
 #include <assert.h>
+
+/*
+ * C11 static_assert() macro
+ * assert.h only defines that name for C11 and above
+ */
+#if !defined(__cplusplus)
+#ifndef static_assert
+#define static_assert _Static_assert
+#endif
+#endif
+
 #include <limits.h>
 #include <stdarg.h>
 #include <stdbool.h>
