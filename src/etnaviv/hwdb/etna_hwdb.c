@@ -131,7 +131,7 @@ etna_query_feature_db(struct etna_core_info *info)
    if (etna_core_has_feature(info, ETNA_FEATURE_CORE_NPU)) {
       info->npu.nn_core_count = db->NNCoreCount;
       info->npu.nn_mad_per_core = db->NNMadPerCore;
-      info->npu.tp_core_count = db->TPEngine_CoreCount;
+      info->npu.tp_core_count = db->TPEngine_CoreCount ? db->TPEngine_CoreCount : 1;
       info->npu.on_chip_sram_size = db->VIP_SRAM_SIZE;
       info->npu.axi_sram_size = db->AXI_SRAM_SIZE;
       info->npu.nn_zrl_bits = db->NN_ZRL_BITS;

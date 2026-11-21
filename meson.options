@@ -655,7 +655,7 @@ option(
 option(
   'teflon',
   type : 'boolean',
-  value : false,
+  value : true,
   description : 'Enable TensorFlow Lite delegate. Default: false'
 )
 
