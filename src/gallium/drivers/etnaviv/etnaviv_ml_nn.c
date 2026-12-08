@@ -782,7 +782,24 @@ etna_ml_lower_add_v8(struct etna_ml_subgraph *subgraph,
    unsigned input_channels = poperation->input_tensors[0]->dims[3];
 
    operation->input_count = 2;
-   if (input_width % 2 == 0 &&
+   /* The reshaped forms below give the NN engine an output width of 1 (or an
+    * input width of 3), which it runs slowly: on the A733 an ADD of
+    * 56x56x24 took 1.77 ms that way against 0.34 ms on one Cortex-A55.
+    * ADD is element-wise, so the plain 1x1 convolution over the two inputs
+    * stacked as 2C channels is correct for any layout; use it whenever the
+    * dimensions fit. */
+   if (input_width <= max_input_dim && input_height <= max_input_dim) {
+      operation->input_width = input_width;
+      operation->input_height = input_height;
+      operation->input_channels = (input_channels * 2) / 1;
+
+      operation->output_width = input_width;
+      operation->output_height = input_height;
+      operation->output_channels = input_channels;
+
+      operation->weight_width = 1;
+      operation->weight_height = 1;
+   } else if (input_width % 2 == 0 &&
        input_height * input_channels <= max_input_dim) {
       operation->input_width = 4;
       operation->input_height = input_height * input_channels;
