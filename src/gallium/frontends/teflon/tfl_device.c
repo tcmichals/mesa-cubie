@@ -3,6 +3,10 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+
 #include "pipe-loader/pipe_loader.h"
 #include "pipe/p_context.h"
 #include "pipe/p_screen.h"
@@ -18,6 +22,7 @@
 /* TODO: Move to TfLiteAsyncKernel for zero-copy of buffers */
 
 static bool fused_relu6_supported(TfLiteTensor *tensor);
+
 
 enum teflon_debug_flags {
    TEFLON_DEBUG_VERBOSE = 1 << 1,
@@ -38,6 +43,83 @@ teflon_debug(const char *format, ...)
       _debug_vprintf(format, ap);
       va_end(ap);
    }
+}
+
+/*
+ * Per-channel (per-axis) quantized convolution weights are not supported by
+ * the etnaviv NN lowering. With TEFLON_PER_CHANNEL=requant, fold the
+ * per-channel scales into one per-tensor scale (the largest one) when the
+ * graph is loaded: w' = round((w - zp_c) * s_c / s_max), b' = round(b * s_c / s_max).
+ * The channel with the largest scale stays exact; channels with a smaller
+ * scale lose resolution, so check the accuracy (cosine against the CPU) before
+ * using it for a model. Off by default.
+ */
+static bool
+per_channel_requant_enabled(void)
+{
+   static int enabled = -1;
+
+   if (enabled < 0) {
+      const char *v = getenv("TEFLON_PER_CHANNEL");
+      enabled = v && !strcmp(v, "requant");
+   }
+   return enabled;
+}
+
+static void
+requantize_per_channel(struct pipe_tensor *weights, struct pipe_tensor *bias,
+                       unsigned channels, bool depthwise)
+{
+   unsigned count = weights->dims[0] * weights->dims[1] * weights->dims[2] * weights->dims[3];
+   unsigned inner = count / channels;
+   float s_max = 0.0f, s_min = INFINITY;
+
+   if (!weights->scales || !weights->data || weights->type_size != 1 ||
+       channels == 0 || count % channels)
+      return;
+
+   for (unsigned c = 0; c < channels; c++) {
+      s_max = MAX2(s_max, weights->scales[c]);
+      s_min = MIN2(s_min, weights->scales[c]);
+   }
+   if (s_max <= 0.0f)
+      return;
+
+   for (unsigned i = 0; i < count; i++) {
+      /* OHWI for convolutions (axis 0), 1HWC for depthwise (axis 3) */
+      unsigned c = depthwise ? i % channels : i / inner;
+      float ratio = weights->scales[c] / s_max;
+      int zp = weights->zero_points ? weights->zero_points[c] : 0;
+      int w = weights->is_signed ? (int)(int8_t)weights->data[i] : (int)weights->data[i];
+      long v = lroundf((w - zp) * ratio);
+
+      if (weights->is_signed)
+         weights->data[i] = (uint8_t)(int8_t)CLAMP(v, -127, 127);
+      else
+         weights->data[i] = (uint8_t)CLAMP(v + 128, 0, 255);
+   }
+
+   if (bias && bias->data && bias->type_size == 4 && bias->scales) {
+      int32_t *b = (int32_t *)bias->data;
+      for (unsigned c = 0; c < channels; c++)
+         b[c] = (int32_t)lround((double)b[c] * weights->scales[c] / s_max);
+      bias->scale = bias->scales[0] / weights->scales[0] * s_max;
+      free(bias->scales);
+      bias->scales = NULL;
+      free(bias->zero_points);
+      bias->zero_points = NULL;
+      bias->zero_point = 0;
+   }
+
+   teflon_debug("teflon: per-channel weights requantized to scale %f (%u channels, smallest/largest scale %.3f)\n",
+                s_max, channels, s_min / s_max);
+
+   weights->scale = s_max;
+   weights->zero_point = weights->is_signed ? 0 : 128;
+   free(weights->scales);
+   weights->scales = NULL;
+   free(weights->zero_points);
+   weights->zero_points = NULL;
 }
 
 struct teflon_delegate {
@@ -96,6 +178,12 @@ fill_operation(struct teflon_delegate *delegate, TfLiteContext *tf_context, TfLi
       operation->type = PIPE_ML_OPERATION_TYPE_CONVOLUTION;
       operation->conv.weight_tensor = &tensors[node->inputs->data[1]];
       operation->conv.bias_tensor = &tensors[node->inputs->data[2]];
+      if (operation->conv.weight_tensor->scales && per_channel_requant_enabled()) {
+         bool dw = node_registration->builtin_code == kTfLiteBuiltinDepthwiseConv2d;
+         struct pipe_tensor *w = operation->conv.weight_tensor;
+         requantize_per_channel(w, operation->conv.bias_tensor,
+                                dw ? w->dims[3] : w->dims[0], dw);
+      }
       if (node_registration->builtin_code == kTfLiteBuiltinConv2d) {
          TfLiteConvParams *params = (TfLiteConvParams *)node->builtin_data;
 
