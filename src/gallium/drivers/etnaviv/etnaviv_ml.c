@@ -525,9 +525,26 @@ lower_operations(struct etna_ml_subgraph *subgraph,
             bool to_channels_first = poperation->transpose.perm[1] == 3;
             enum etna_ml_tensor_layout out_layout = ETNA_ML_LAYOUT_NCHW;
 
-            if (in->act_layout == ETNA_ML_LAYOUT_NCHW) {
+            if (in->act_layout == ETNA_ML_LAYOUT_NCHW && to_channels_first) {
                /* The data is already channels-first in memory: relabel only. */
                add_bypass(poperation, input_tensors[0], operation, etna_operations);
+            } else if (in->act_layout == ETNA_ML_LAYOUT_NCHW) {
+               /* perm (0, 2, 3, 1) of channels-first data: the input [1, H, W, C]
+                * is stored (C, H, W) and the output [1, W, C, H] must be stored
+                * (W, C, H). Detranspose to (H, W, C) first, then detranspose
+                * that, read as the channels-first form of the output. */
+               ML_DBG("Explicit channels-last transpose of NCHW data.\n");
+               struct etna_operation *first = calloc(1, sizeof(*first));
+               etna_ml_lower_detranspose(subgraph, poperation->input_tensors[0], first);
+               first->input_tensors[0] = input_tensors[0];
+               first->output_tensors[0] = etna_ml_allocate_tensor(subgraph);
+               list_addtail(&first->link, etna_operations);
+
+               etna_ml_lower_detranspose(subgraph, poperation->output_tensors[0], operation);
+               operation->input_tensors[0] = first->output_tensors[0];
+               operation->output_tensors[0] = poperation->output_tensors[0]->index;
+               list_addtail(&operation->link, etna_operations);
+               out_layout = ETNA_ML_LAYOUT_NHWC;
             } else if (to_channels_first) {
                /* NHWC data (e.g. a graph input): the bytes have to move.
                 * NHWC -> NCHW is the same job as the implicit transpose. */
