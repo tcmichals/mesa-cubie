@@ -705,6 +705,7 @@ etna_ml_lower_add_v7(struct etna_ml_subgraph *subgraph,
 
    operation->type = ETNA_JOB_TYPE_NN;
    operation->addition = true;
+   operation->relu = poperation->add.relu;
    operation->depthwise = false;
    operation->pointwise = false;
    operation->pooling_first_pixel = false;
@@ -769,6 +770,7 @@ etna_ml_lower_add_v8(struct etna_ml_subgraph *subgraph,
 
    operation->type = ETNA_JOB_TYPE_NN;
    operation->addition = false;
+   operation->relu = poperation->add.relu;
    operation->depthwise = false;
    operation->pointwise = false;
    operation->pooling_first_pixel = false;

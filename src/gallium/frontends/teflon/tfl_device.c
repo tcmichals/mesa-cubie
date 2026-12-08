@@ -182,12 +182,30 @@ fill_operation(struct teflon_delegate *delegate, TfLiteContext *tf_context, TfLi
       }
       break;
    }
-   case kTfLiteBuiltinAdd: {
-      TfLiteAddParams *params = (TfLiteAddParams *)node->builtin_data;
+   case kTfLiteBuiltinAdd:
+   case kTfLiteBuiltinSub: {
+      TfLiteFusedActivation activation;
 
-      operation->type = PIPE_ML_OPERATION_TYPE_ADD;
-      operation->add.relu = params->activation == kTfLiteActRelu ||
-                            params->activation == kTfLiteActRelu6;
+      if (node_registration->builtin_code == kTfLiteBuiltinAdd) {
+         operation->type = PIPE_ML_OPERATION_TYPE_ADD;
+         activation = ((TfLiteAddParams *)node->builtin_data)->activation;
+      } else {
+         operation->type = PIPE_ML_OPERATION_TYPE_SUBTRACT;
+         activation = ((TfLiteSubParams *)node->builtin_data)->activation;
+      }
+
+      /* The NN engine can only clamp at zero; ReLU6 also needs the output
+       * range to end at 6, other activations are not supported. */
+      if (activation != kTfLiteActNone &&
+          activation != kTfLiteActRelu &&
+          activation != kTfLiteActRelu6)
+         return false;
+
+      operation->add.relu = activation == kTfLiteActRelu ||
+                            activation == kTfLiteActRelu6;
+
+      if (activation == kTfLiteActRelu6)
+         return fused_relu6_supported(&tf_context->tensors[node->outputs->data[0]]);
       break;
    }
    case kTfLiteBuiltinConcatenation: {
@@ -251,9 +269,6 @@ fill_operation(struct teflon_delegate *delegate, TfLiteContext *tf_context, TfLi
       break;
    case kTfLiteBuiltinLogistic:
       operation->type = PIPE_ML_OPERATION_TYPE_LOGISTIC;
-      break;
-   case kTfLiteBuiltinSub:
-      operation->type = PIPE_ML_OPERATION_TYPE_SUBTRACT;
       break;
    case kTfLiteBuiltinTranspose: {
       int32_t *perm = tf_context->tensors[node->inputs->data[1]].data.data;

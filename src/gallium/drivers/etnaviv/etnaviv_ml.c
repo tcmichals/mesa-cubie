@@ -331,6 +331,29 @@ lower_operations(struct etna_ml_subgraph *subgraph,
       struct etna_operation *operation = calloc(1, sizeof(*operation));
       assert(poperation->input_count <= MAX_TENSORS);
       unsigned input_tensors[MAX_TENSORS] = {};
+      bool mixed_layouts = false;
+
+      /* Element-wise operations work in any layout, but both inputs must use
+       * the same one. A graph input is NHWC while the output of an NN job is
+       * NCHW, so transpose both to NCHW when they differ. */
+      if (poperation->type == PIPE_ML_OPERATION_TYPE_ADD ||
+          poperation->type == PIPE_ML_OPERATION_TYPE_SUBTRACT) {
+         enum etna_ml_tensor_layout first = ETNA_ML_LAYOUT_ANY;
+
+         for (int i = 0; i < poperation->input_count; i++) {
+            struct etna_ml_tensor *t = etna_ml_get_tensor(subgraph, poperation->input_tensors[i]->index);
+            enum etna_ml_tensor_layout layout = t->act_layout;
+
+            if (poperation->input_tensors[i]->data != NULL)
+               continue;
+            if (!etna_ml_find_producer(poperations, count, poperation->input_tensors[i]->index))
+               layout = ETNA_ML_LAYOUT_NHWC;
+            if (first == ETNA_ML_LAYOUT_ANY)
+               first = layout;
+            else if (layout != first)
+               mixed_layouts = true;
+         }
+      }
 
       for (int i = 0; i < poperation->input_count; i++) {
          struct etna_ml_tensor *tensor = etna_ml_get_tensor(subgraph, poperation->input_tensors[i]->index);
@@ -338,7 +361,8 @@ lower_operations(struct etna_ml_subgraph *subgraph,
 
          if (poperation->type == PIPE_ML_OPERATION_TYPE_CONVOLUTION ||
              poperation->type == PIPE_ML_OPERATION_TYPE_FULLY_CONNECTED ||
-             poperation->type == PIPE_ML_OPERATION_TYPE_CONCATENATION)
+             poperation->type == PIPE_ML_OPERATION_TYPE_CONCATENATION ||
+             mixed_layouts)
             operation_layout = ETNA_ML_LAYOUT_NCHW;
 
          if (!etna_ml_find_producer(poperations, count, poperation->input_tensors[i]->index)) {
@@ -675,11 +699,22 @@ etna_ml_operation_supported(struct pipe_ml_device *pdevice,
       }
       case PIPE_ML_OPERATION_TYPE_SUBTRACT:
       case PIPE_ML_OPERATION_TYPE_ADD: {
-         if (etna_core_has_feature(info, ETNA_FEATURE_NN_TENSOR_ADD_EXT_CMD))
-            supported = false;
-         else
-            supported = operation->input_tensors[0]->data == NULL &&
-                        operation->input_tensors[1]->data == NULL;
+         struct pipe_tensor *in0 = operation->input_tensors[0];
+         struct pipe_tensor *in1 = operation->input_tensors[1];
+
+         /* The v7 lowering uses the NN tensor-add fields, which HW_V83 cores
+          * moved to the extended command. The v8 lowering is a plain
+          * convolution and does not use them. */
+         if (screen->specs.nn_core_version < 8 &&
+             etna_core_has_feature(info, ETNA_FEATURE_NN_TENSOR_ADD_EXT_CMD))
+            break;
+
+         supported = in0->data == NULL &&
+                     in1->data == NULL &&
+                     in0->index != in1->index &&
+                     tensor_quantization_supported(in0) &&
+                     tensor_quantization_supported(in1) &&
+                     tensor_quantization_supported(operation->output_tensors[0]);
          break;
       }
       case PIPE_ML_OPERATION_TYPE_CONCATENATION: {
