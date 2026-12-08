@@ -119,7 +119,8 @@ struct etna_nn_params {
    FIELD(out_image_data_type_bit_2, 1)
    FIELD(post_multiplier_1_to_6, 6)
    FIELD(post_shift_bit_5_6, 2)
-   FIELD(unused5, 2)
+   FIELD(post_shift_bit_7, 1)
+   FIELD(unused5, 1)
 
    /* 16 */
    FIELD(in_image_x_stride, 16)
@@ -995,6 +996,9 @@ static struct etna_bo *
 create_nn_config(struct etna_ml_subgraph *subgraph, const struct etna_operation *operation, struct etna_bo *coefficients, unsigned coef_cache_size)
 {
    struct etna_screen *screen = subgraph->screen;
+   struct etna_core_info *info = etna_gpu_get_core_info(screen->npu);
+   bool has_slice_stride = etna_core_has_feature(info, ETNA_FEATURE_NN_CMD_SUPPORT_SLICE);
+   bool has_fp_post_scale = etna_core_has_feature(info, ETNA_FEATURE_FP_INIMAGE_POST_SCALE);
    unsigned nn_core_count = etna_ml_get_core_info(screen)->nn_core_count;
    unsigned nn_core_version = screen->specs.nn_core_version;
    unsigned oc_sram_size = etna_ml_get_core_info(screen)->on_chip_sram_size;
@@ -1083,7 +1087,8 @@ create_nn_config(struct etna_ml_subgraph *subgraph, const struct etna_operation 
    map->in_image_x_size = input_width;
    map->in_image_y_size = input_height;
    map->in_image_x_stride = input_width;
-   map->in_image_y_stride = input_height;
+   map->in_image_y_stride = has_slice_stride ?
+      input_width * input_height : input_height;
    map->in_image_data_type = ETNA_NN_INT8;
    map->in_image_data_type_bit_2 = ETNA_NN_INT8 >> 2;
    map->in_image_circular_buf_size = 0x0;
@@ -1135,7 +1140,8 @@ create_nn_config(struct etna_ml_subgraph *subgraph, const struct etna_operation 
    map->out_image_z_size = output_channels;
 
    map->out_image_x_stride = map->out_image_x_size;
-   map->out_image_y_stride = map->out_image_y_size;
+   map->out_image_y_stride = has_slice_stride ?
+      map->out_image_x_size * map->out_image_y_size : map->out_image_y_size;
 
    map->out_image_data_type = ETNA_NN_INT8;
    map->out_image_data_type_bit_2 = ETNA_NN_INT8 >> 2;
@@ -1253,12 +1259,22 @@ create_nn_config(struct etna_ml_subgraph *subgraph, const struct etna_operation 
 
    float conv_scale = (operation->input_scale * operation->weight_scale) / operation->output_scale;
    uint32_t scale_bits = fui(conv_scale);
-   /* Taken from https://github.com/pytorch/QNNPACK/blob/master/src/qnnpack/requantization.h#L130 */
-   unsigned shift = 127 + 31 - 32 - (scale_bits >> 23);
-   if (nn_core_version == 8)
-      shift += 1;
-   else
-      shift += 16;
+   unsigned shift;
+   if (has_fp_post_scale) {
+      /* HW_V83 cores with FP_INIMAGE_POST_SCALE take the raw IEEE-754 biased
+       * exponent directly alongside the 23-bit mantissa in post_multiplier*.
+       */
+      shift = (scale_bits >> 23) & 0xff;
+      map->post_shift_bit_7 = (shift >> 7) & 0x1;
+   } else {
+      /* Taken from https://github.com/pytorch/QNNPACK/blob/master/src/qnnpack/requantization.h#L130 */
+      shift = 127 + 31 - 32 - (scale_bits >> 23);
+      if (nn_core_version == 8)
+         shift += 1;
+      else
+         shift += 16;
+      map->post_shift_bit_7 = 0;
+   }
 
    /* Divides by 2 * (post_shift - 18), rounding to nearest integer. If result doesn't fit in 8 bits, it is clamped to 255. galcore sets to 15 if INT8, to 0 if UINT8. */
    map->post_shift = shift & 0x1f;

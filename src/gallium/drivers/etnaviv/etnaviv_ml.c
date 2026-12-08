@@ -650,6 +650,9 @@ bool
 etna_ml_operation_supported(struct pipe_ml_device *pdevice,
                             const struct pipe_ml_operation *operation)
 {
+   struct etna_screen *screen = etna_ml_device_screen(pdevice);
+   struct etna_core_info *info = etna_gpu_get_core_info(screen->npu);
+   unsigned tp_core_count = info->npu.tp_core_count;
    bool supported = false;
 
    switch (operation->type) {
@@ -672,8 +675,11 @@ etna_ml_operation_supported(struct pipe_ml_device *pdevice,
       }
       case PIPE_ML_OPERATION_TYPE_SUBTRACT:
       case PIPE_ML_OPERATION_TYPE_ADD: {
-         supported = operation->input_tensors[0]->data == NULL &&
-                     operation->input_tensors[1]->data == NULL;
+         if (etna_core_has_feature(info, ETNA_FEATURE_NN_TENSOR_ADD_EXT_CMD))
+            supported = false;
+         else
+            supported = operation->input_tensors[0]->data == NULL &&
+                        operation->input_tensors[1]->data == NULL;
          break;
       }
       case PIPE_ML_OPERATION_TYPE_CONCATENATION: {
@@ -700,6 +706,8 @@ etna_ml_operation_supported(struct pipe_ml_device *pdevice,
          break;
       }
       case PIPE_ML_OPERATION_TYPE_PAD: {
+         if (tp_core_count == 0)
+            break;
          supported = operation->pad.before_x <= 2 &&
                      operation->pad.after_x <= 2 &&
                      operation->pad.before_y <= 2 &&
@@ -726,10 +734,12 @@ etna_ml_operation_supported(struct pipe_ml_device *pdevice,
          break;
       }
       case PIPE_ML_OPERATION_TYPE_RESHAPE:
+         supported = true;
+         break;
       case PIPE_ML_OPERATION_TYPE_RELU:
       case PIPE_ML_OPERATION_TYPE_ABSOLUTE:
       case PIPE_ML_OPERATION_TYPE_LOGISTIC:
-         supported = true;
+         supported = tp_core_count > 0;
          break;
       default:
          return false;
@@ -887,17 +897,7 @@ etna_ml_subgraph_invoke(struct pipe_context *pctx, struct pipe_ml_subgraph *psub
       is_initialized = true;
    }
 
-   if (!DBG_ENABLED(ETNA_DBG_NPU_NO_BATCHING)) {
-      /* These zeroes match the blob's cmdstream. They are here to make diff'ing easier.*/
-      etna_cmd_stream_emit(stream, 0x0);
-      etna_cmd_stream_emit(stream, 0x0);
-      etna_cmd_stream_emit(stream, 0x0);
-      etna_cmd_stream_emit(stream, 0x0);
-      etna_cmd_stream_emit(stream, 0x0);
-      etna_cmd_stream_emit(stream, 0x0);
-      etna_cmd_stream_emit(stream, 0x0);
-      etna_cmd_stream_emit(stream, 0x0);
-   }
+   bool has_gpu_cmds = false;
 
    for (int i = 0; i < inputs_count; i++) {
       struct etna_ml_tensor *tensor = etna_ml_get_tensor(subgraph, input_idxs[i]);
@@ -942,6 +942,41 @@ etna_ml_subgraph_invoke(struct pipe_context *pctx, struct pipe_ml_subgraph *psub
          }
       }
 
+      if (operation->type == ETNA_JOB_TYPE_TP && tp_core_count == 0) {
+         if (has_gpu_cmds) {
+            if (!DBG_ENABLED(ETNA_DBG_NPU_NO_BATCHING))
+               close_batch(pctx);
+            pctx->flush(pctx, NULL, 0);
+            stream = ctx->stream;
+            has_gpu_cmds = false;
+         }
+
+         etna_ml_execute_operation_tp_cpu(pctx, operation);
+
+         if (DBG_ENABLED(ETNA_DBG_DUMP_SHADERS)) {
+            struct pipe_transfer *transfer = NULL;
+            pipe_buffer_map(pctx, operation->output, PIPE_MAP_READ, &transfer);
+            dump_bo(etna_buffer_resource(operation->output)->bo, "output", i, 0, operation->output_offset, 0);
+            pipe_buffer_unmap(pctx, transfer);
+         }
+
+         i++;
+         continue;
+      }
+
+      if (!has_gpu_cmds && !DBG_ENABLED(ETNA_DBG_NPU_NO_BATCHING)) {
+         /* These zeroes match the blob's cmdstream. They are here to make diff'ing easier.*/
+         etna_cmd_stream_emit(stream, 0x0);
+         etna_cmd_stream_emit(stream, 0x0);
+         etna_cmd_stream_emit(stream, 0x0);
+         etna_cmd_stream_emit(stream, 0x0);
+         etna_cmd_stream_emit(stream, 0x0);
+         etna_cmd_stream_emit(stream, 0x0);
+         etna_cmd_stream_emit(stream, 0x0);
+         etna_cmd_stream_emit(stream, 0x0);
+         has_gpu_cmds = true;
+      }
+
       if (DBG_ENABLED(ETNA_DBG_NPU_NO_BATCHING)) {
          /* These zeroes match the blob's cmdstream. They are here to make diff'ing easier.*/
          etna_cmd_stream_emit(stream, 0x0);
@@ -952,9 +987,10 @@ etna_ml_subgraph_invoke(struct pipe_context *pctx, struct pipe_ml_subgraph *psub
          etna_cmd_stream_emit(stream, 0x0);
          etna_cmd_stream_emit(stream, 0x0);
          etna_cmd_stream_emit(stream, 0x0);
+         has_gpu_cmds = true;
       }
 
-      for (unsigned j = 0; j < tp_core_count && operation->configs[j]; j++)
+      for (unsigned j = 0; j < MAX_CONFIG_BOS && operation->configs[j]; j++)
          etna_cmd_stream_ref_bo(stream, operation->configs[j], ETNA_RELOC_READ);
       if (operation->coefficients)
          etna_cmd_stream_ref_bo(stream, operation->coefficients, ETNA_RELOC_READ);
@@ -992,15 +1028,16 @@ etna_ml_subgraph_invoke(struct pipe_context *pctx, struct pipe_ml_subgraph *psub
          }
 
          stream = ctx->stream;
+         has_gpu_cmds = false;
       }
 
       i++;
    }
 
-   if (!DBG_ENABLED(ETNA_DBG_NPU_NO_BATCHING))
+   if (has_gpu_cmds && !DBG_ENABLED(ETNA_DBG_NPU_NO_BATCHING))
       close_batch(pctx);
 
-   if (DBG_ENABLED(ETNA_DBG_FLUSH_ALL))
+   if (has_gpu_cmds && DBG_ENABLED(ETNA_DBG_FLUSH_ALL))
       pctx->flush(pctx, NULL, 0);
 }
 

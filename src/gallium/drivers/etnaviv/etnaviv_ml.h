@@ -78,6 +78,20 @@ struct etna_vip_instruction {
    unsigned output_offset;
 
    struct etna_bo *kernel;
+
+   /* Saved parameters for CPU TP fallback when hardware TP_ENGINE == 0 */
+   struct {
+      unsigned input_width;
+      unsigned input_height;
+      unsigned input_channels;
+      unsigned output_width;
+      unsigned output_height;
+      unsigned output_channels;
+      unsigned stride;
+      unsigned weight_width;
+      bool padding_same;
+      uint8_t input_zero_point;
+   } tp_cpu;
 };
 
 #define MAX_TENSORS 10
