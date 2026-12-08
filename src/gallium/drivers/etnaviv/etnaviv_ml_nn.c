@@ -179,6 +179,7 @@ struct etna_nn_params {
    FIELD(further6, 32)
    FIELD(further7, 32)
    FIELD(further8, 32)
+   uint32_t ext_pad[14];
 };
 
 static void
@@ -1080,6 +1081,13 @@ create_nn_config(struct etna_ml_subgraph *subgraph, const struct etna_operation 
    map->further6 = 0x0;
    map->further7 = 0x0;
    map->further8 = 0x0;
+   if (has_fp_post_scale) {
+      map->further2 = 0x00015000;
+      map->further3 = 0x00000000;
+      map->further6 = 0x00000004;
+      memset(map->ext_pad, 0, sizeof(map->ext_pad));
+      map->ext_pad[1] = 0x07ffffff;
+   }
 
    struct pipe_resource *input = etna_ml_get_resource(subgraph, operation->input_tensors[0]);
    unsigned offset = etna_ml_get_offset(subgraph, operation->input_tensors[0]);
@@ -1334,6 +1342,21 @@ etna_ml_emit_operation_nn(struct pipe_context *pctx,
 {
    struct etna_context *ctx = etna_context(pctx);
    struct etna_cmd_stream *stream = ctx->stream;
+   struct etna_core_info *info = etna_gpu_get_core_info(subgraph->screen->npu);
+
+   if (etna_core_has_feature(info, ETNA_FEATURE_FP_INIMAGE_POST_SCALE)) {
+      etna_set_state(stream, VIVS_GL_OCB_REMAP_START, 0x0);
+      etna_set_state(stream, VIVS_GL_OCB_REMAP_END, 0x0);
+      etna_set_state(stream, VIVS_GL_NN_CONFIG, 0x0493e040);
+      etna_set_state(stream, 0x03968, 0x00451440);
+      etna_set_state_reloc(stream, VIVS_PS_NN_INST_ADDR, &(struct etna_reloc) {
+         .bo = operation->configs[0],
+         .flags = ETNA_RELOC_READ,
+         .offset = 1,
+      });
+      return;
+   }
+
    unsigned offset = idx + 1;
    unsigned nn_config = VIVS_GL_NN_CONFIG_NN_CORE_COUNT(0x0); /* This disables power control of NN cores and enables all of them */
 
