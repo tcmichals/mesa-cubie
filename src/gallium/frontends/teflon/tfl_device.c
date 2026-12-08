@@ -47,6 +47,10 @@ struct teflon_delegate {
    struct pipe_ml_device *ml_dev;
    struct pipe_tensor *tensors;
    unsigned tensor_count;
+
+   /* Created at the first invoke and kept for the life of the delegate:
+    * creating a context per invoke costs time on every inference. */
+   struct pipe_context *context;
 };
 
 struct teflon_subgraph {
@@ -631,8 +635,15 @@ partition_invoke(TfLiteContext *tf_context, TfLiteNode *node)
    struct teflon_delegate *delegate = (struct teflon_delegate *)node->delegate;
    struct teflon_subgraph *tsubgraph = (struct teflon_subgraph *)node->user_data;
    struct pipe_ml_subgraph *subgraph = tsubgraph->base;
-   struct pipe_context *context = delegate->screen->context_create(delegate->screen, NULL, PIPE_CONTEXT_COMPUTE_ONLY);
+   struct pipe_context *context;
    long start = 0, end = 0;
+
+   if (!delegate->context) {
+      delegate->context = delegate->screen->context_create(delegate->screen, NULL, PIPE_CONTEXT_COMPUTE_ONLY);
+      if (!delegate->context)
+         return kTfLiteError;
+   }
+   context = delegate->context;
 
    if (unlikely(debug_get_option_debug_teflon() & TEFLON_DEBUG_VERBOSE)) {
       struct timespec time;
@@ -676,9 +687,6 @@ partition_invoke(TfLiteContext *tf_context, TfLiteNode *node)
       end = (long)time.tv_sec * 1000 + (long)time.tv_nsec / 1000000;
       teflon_debug("teflon: invoked graph, took %ld ms\n", (end - start));
    }
-
-   context->destroy(context);
-   context = NULL;
 
    return kTfLiteOk;
 }
@@ -1041,6 +1049,9 @@ tflite_plugin_destroy_delegate(TfLiteDelegate *tf_delegate)
          free(delegate->tensors[i].data);
    }
    free(delegate->tensors);
+
+   if (delegate->context)
+      delegate->context->destroy(delegate->context);
 
    delegate->screen->destroy(delegate->screen);
    pipe_loader_release(&delegate->dev, 1);

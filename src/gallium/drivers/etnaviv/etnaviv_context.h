@@ -150,6 +150,9 @@ struct etna_framebuffer_state {
 struct etna_context {
    struct pipe_context base;
 
+   /* NPU init commands (init_npu) were emitted on this context */
+   bool ml_initialized;
+
    /* GPU-specific implementation to emit texture state */
    void (*emit_texture_state)(struct etna_context *pctx);
    /* Get sampler TS pointer for sampler view */

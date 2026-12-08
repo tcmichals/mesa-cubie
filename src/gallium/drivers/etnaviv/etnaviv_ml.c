@@ -925,11 +925,9 @@ etna_ml_subgraph_invoke(struct pipe_context *pctx, struct pipe_ml_subgraph *psub
    unsigned tp_core_count = etna_ml_get_core_info(ctx->screen)->tp_core_count;
    struct etna_ml_subgraph *subgraph = (struct etna_ml_subgraph *)(psubgraph);
    struct etna_cmd_stream *stream = ctx->stream;
-   static bool is_initialized = false;
-
-   if (!is_initialized) {
+   if (!ctx->ml_initialized) {
       init_npu(pctx);
-      is_initialized = true;
+      ctx->ml_initialized = true;
    }
 
    bool has_gpu_cmds = false;
