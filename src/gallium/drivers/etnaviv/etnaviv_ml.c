@@ -521,10 +521,36 @@ lower_operations(struct etna_ml_subgraph *subgraph,
             break;
          }
          case PIPE_ML_OPERATION_TYPE_TRANSPOSE: {
-            add_bypass(poperation, input_tensors[0], operation, etna_operations);
-            struct etna_ml_tensor *tensor = etna_ml_get_tensor(subgraph, operation->output_tensors[0]);
-            tensor->act_layout = ETNA_ML_LAYOUT_NCHW;
-            tensor->exp_layout = ETNA_ML_LAYOUT_NCHW;
+            struct etna_ml_tensor *in = etna_ml_get_tensor(subgraph, input_tensors[0]);
+            bool to_channels_first = poperation->transpose.perm[1] == 3;
+            enum etna_ml_tensor_layout out_layout = ETNA_ML_LAYOUT_NCHW;
+
+            if (in->act_layout == ETNA_ML_LAYOUT_NCHW) {
+               /* The data is already channels-first in memory: relabel only. */
+               add_bypass(poperation, input_tensors[0], operation, etna_operations);
+            } else if (to_channels_first) {
+               /* NHWC data (e.g. a graph input): the bytes have to move.
+                * NHWC -> NCHW is the same job as the implicit transpose. */
+               ML_DBG("Explicit transpose of NHWC data.\n");
+               etna_ml_lower_transpose(subgraph, poperation->input_tensors[0], operation);
+               operation->input_tensors[0] = input_tensors[0];
+               operation->output_tensors[0] = poperation->output_tensors[0]->index;
+               list_addtail(&operation->link, etna_operations);
+            } else {
+               /* perm (0, 2, 3, 1) of NHWC data [1, A, B, C] gives [1, B, C, A]:
+                * the input bytes are the channels-first form of the output, so
+                * this is a detranspose into the output shape. */
+               ML_DBG("Explicit channels-last transpose of NHWC data.\n");
+               etna_ml_lower_detranspose(subgraph, poperation->output_tensors[0], operation);
+               operation->input_tensors[0] = input_tensors[0];
+               operation->output_tensors[0] = poperation->output_tensors[0]->index;
+               list_addtail(&operation->link, etna_operations);
+               out_layout = ETNA_ML_LAYOUT_NHWC;
+            }
+
+            struct etna_ml_tensor *tensor = etna_ml_get_tensor(subgraph, poperation->output_tensors[0]->index);
+            tensor->act_layout = out_layout;
+            tensor->exp_layout = out_layout;
 
             break;
          }
