@@ -1,3 +1,5 @@
+#include <unistd.h>
+#include <stdlib.h>
 /*
  * Copyright (c) 2023-2024 Tomeu Vizoso <tomeu@tomeuvizoso.net>
  * SPDX-License-Identifier: MIT
@@ -1549,6 +1551,23 @@ etna_ml_execute_operation_tp_cpu(struct pipe_context *pctx,
    uint8_t *dst = malloc(out_size);
    assert(src && dst);
    memcpy(src, src_wc, in_size);
+
+   if (getenv("ETNA_NPU_REREAD")) {
+      /* DEBUG: has the producer finished? Read again after 20 ms. */
+      uint8_t *again = malloc(in_size);
+      unsigned diff = 0, first = in_size;
+      usleep(20000);
+      memcpy(again, src_wc, in_size);
+      for (unsigned k = 0; k < in_size; k++)
+         if (again[k] != src[k]) {
+            diff++;
+            if (first == in_size)
+               first = k;
+         }
+      fprintf(stderr, "etna-npu-reread: tp_cpu type %d size %u changed %u bytes (first at %u)\n",
+              operation->tp_type, in_size, diff, first);
+      free(again);
+   }
 
    unsigned W = operation->tp_cpu.input_width;
    unsigned H = operation->tp_cpu.input_height;
