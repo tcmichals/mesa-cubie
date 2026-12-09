@@ -894,10 +894,18 @@ fused_relu6_supported(TfLiteTensor *tensor)
    assert(tensor->quantization.type == kTfLiteAffineQuantization);
    affine = (TfLiteAffineQuantization *)tensor->quantization.params;
 
-   /* Handle per-channel quantization where zero_point->size may be 1 */
+   /* The NN engine applies ReLU6 as a clamp at zero plus saturation at the top
+    * of the output range, so it matches TFLite when TFLite's upper clamp
+    * (zero_point + round(6 / scale), see CalculateActivationRangeQuantized) is
+    * at or above the largest code. Compare in integers: in float,
+    * (255 - 0) * (6 / 255) can come out a few ulps above 6.0 and a valid
+    * ReLU6 would be declined. Handle per-channel zero_point->size == 1. */
    for (int i = 0; i < affine->scale->size; i++) {
       int zp_idx = (affine->zero_point->size == 1) ? 0 : i;
-      if ((quantized_max - affine->zero_point->data[zp_idx]) * affine->scale->data[i] > 6.0f)
+      float scale = affine->scale->data[i];
+      if (scale <= 0.0f)
+         return false;
+      if (affine->zero_point->data[zp_idx] + lroundf(6.0f / scale) < quantized_max)
          return false;
    }
    return true;

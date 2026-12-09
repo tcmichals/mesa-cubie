@@ -1170,6 +1170,16 @@ create_nn_config(struct etna_ml_subgraph *subgraph, const struct etna_operation 
    map->out_image_y_stride = has_slice_stride ?
       map->out_image_x_size * map->out_image_y_size : map->out_image_y_size;
 
+   /* in/out_image_y_stride are 16 bits. With slice strides (x * y) a plane
+    * larger than 64 KiB (e.g. a 300x300 input) needs the high bits, which go
+    * to further1: output in [31:16], input in [15:0], as in the vendor
+    * HW_V83 network binaries. */
+   if (has_slice_stride) {
+      unsigned in_slice = input_width * input_height;
+      unsigned out_slice = map->out_image_x_size * map->out_image_y_size;
+      map->further1 = ((out_slice >> 16) << 16) | (in_slice >> 16);
+   }
+
    map->out_image_data_type = ETNA_NN_INT8;
    map->out_image_data_type_bit_2 = ETNA_NN_INT8 >> 2;
    map->out_image_circular_buf_size = 0x0;
