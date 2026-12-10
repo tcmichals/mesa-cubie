@@ -81,6 +81,8 @@ static const struct debug_named_value etna_debug_options[] = {
    {"perf",           ETNA_DBG_PERF, "Enable performance warnings"},
    {"npu_parallel",   ETNA_DBG_NPU_PARALLEL, "Enable parallelism inside NPU batches (unsafe)"},
    {"npu_no_batching",ETNA_DBG_NPU_NO_BATCHING, "Disable batching NPU jobs"},
+   {"npu_serial",     ETNA_DBG_NPU_SERIAL, "Run v8 NN jobs one after another (no overlap)"},
+   {"npu_wait_older", ETNA_DBG_NPU_WAIT_OLDER, "v8 NN overlap: wait with further6 bit 11 for older jobs (experimental)"},
    {"no_texdesc"     ,ETNA_DBG_NO_TEXDESC, "Disable texture descriptor"},
    DEBUG_NAMED_VALUE_END
 };

@@ -920,6 +920,8 @@ etna_ml_subgraph_create(struct pipe_ml_device *pdevice,
       util_dynarray_append(&subgraph->operations, instruction);
    }
 
+   etna_ml_nn_plan_overlap(subgraph);
+
    list_for_each_entry_safe(struct etna_operation, operation, &operations, link) {
       free(operation->weight_tensor);
       free(operation->bias_tensor);

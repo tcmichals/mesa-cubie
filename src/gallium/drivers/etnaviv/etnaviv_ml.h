@@ -66,6 +66,13 @@ struct etna_ml_subgraph {
    struct util_dynarray tensors; /* Contains struct etna_ml_tensor */
 };
 
+/* A byte range of a buffer object; size 0 means "to the end of the BO". */
+struct etna_ml_bo_range {
+   struct etna_bo *bo;
+   unsigned offset;
+   unsigned size;
+};
+
 struct etna_vip_instruction {
    enum etna_job_type type;
    enum etna_ml_tp_type tp_type;
@@ -77,6 +84,14 @@ struct etna_vip_instruction {
    unsigned input_offset;
    struct pipe_resource *output;
    unsigned output_offset;
+
+   /* HW_V83 NN jobs: the memory the job reads and writes, used to decide
+    * whether the next NN job may start before this one has finished
+    * (nn_overlap, instruction address + 1). */
+   struct etna_ml_bo_range reads[2];
+   unsigned num_reads;
+   struct etna_ml_bo_range write;
+   bool nn_overlap;
 
    struct etna_bo *kernel;
 

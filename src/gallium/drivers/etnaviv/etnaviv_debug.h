@@ -45,6 +45,10 @@ enum etna_dbg {
    ETNA_DBG_PERF            = BITFIELD_BIT(7),
    ETNA_DBG_ML_MSGS         = BITFIELD_BIT(8),
 
+   /* NPU job ordering (v8 NN) */
+   ETNA_DBG_NPU_SERIAL      = BITFIELD_BIT(10), /* Run v8 NN jobs one after another */
+   ETNA_DBG_NPU_WAIT_OLDER  = BITFIELD_BIT(11), /* v8 NN: further6 bit 11 instead of a chain break (experimental) */
+
    /* Bypasses */
    ETNA_DBG_NO_TS           = BITFIELD_BIT(12), /* Disable TS */
    ETNA_DBG_NO_AUTODISABLE  = BITFIELD_BIT(13), /* Disable autodisable */

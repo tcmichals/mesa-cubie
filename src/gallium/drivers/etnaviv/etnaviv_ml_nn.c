@@ -12,6 +12,7 @@
 #include "etnaviv_emit.h"
 #include "etnaviv_ml.h"
 #include "etnaviv_ml_nn.h"
+#include "etnaviv_resource.h"
 
 #define ETNA_NN_INT8 0
 
@@ -1354,6 +1355,18 @@ create_nn_config(struct etna_ml_subgraph *subgraph, const struct etna_operation 
    return bo;
 }
 
+static void
+set_bo_range(struct etna_ml_subgraph *subgraph, unsigned tensor, unsigned min_size,
+             struct etna_ml_bo_range *range)
+{
+   unsigned size = etna_ml_get_size(subgraph, tensor);
+
+   range->bo = etna_buffer_resource(etna_ml_get_resource(subgraph, tensor))->bo;
+   range->offset = etna_ml_get_offset(subgraph, tensor);
+   /* Unknown size: the rest of the BO. */
+   range->size = size ? MAX2(size, min_size) : 0;
+}
+
 void
 etna_ml_compile_operation_nn(struct etna_ml_subgraph *subgraph, const struct etna_operation *operation,
                              struct etna_vip_instruction *instruction)
@@ -1379,6 +1392,165 @@ etna_ml_compile_operation_nn(struct etna_ml_subgraph *subgraph, const struct etn
    instruction->configs[0] = create_nn_config(subgraph, operation, instruction->coefficients, coef_cache_size);
    instruction->input_offset = etna_ml_get_offset(subgraph, operation->input_tensors[0]);
    instruction->output_offset = etna_ml_get_offset(subgraph, operation->output_tensors[0]);
+
+   /* The job reads input_width x input_height x input_channels bytes from
+    * the first input; for an ADD/SUB lowered to a 1x1 convolution that
+    * covers both inputs, which lie one after the other in the same BO. The
+    * second input is recorded as well in case the tensor sizes say more. */
+   set_bo_range(subgraph, operation->input_tensors[0],
+                operation->input_width * operation->input_height * operation->input_channels,
+                &instruction->reads[0]);
+   instruction->num_reads = 1;
+   if (operation->input_count > 1)
+      set_bo_range(subgraph, operation->input_tensors[1],
+                   operation->input_tensor_sizes[1],
+                   &instruction->reads[instruction->num_reads++]);
+   set_bo_range(subgraph, operation->output_tensors[0],
+                operation->output_width * operation->output_height * operation->output_channels,
+                &instruction->write);
+}
+
+static bool
+bo_ranges_overlap(const struct etna_ml_bo_range *a, const struct etna_ml_bo_range *b)
+{
+   if (a->bo != b->bo)
+      return false;
+
+   uint64_t a_end = a->size ? (uint64_t)a->offset + a->size : UINT64_MAX;
+   uint64_t b_end = b->size ? (uint64_t)b->offset + b->size : UINT64_MAX;
+
+   return a->offset < b_end && b->offset < a_end;
+}
+
+/* Whether NN job b must not run before NN job a has finished: b reads what a
+ * writes (RAW), or b writes what a reads or writes (WAR, WAW). */
+static bool
+nn_job_depends(const struct etna_vip_instruction *a, const struct etna_vip_instruction *b)
+{
+   for (unsigned i = 0; i < b->num_reads; i++)
+      if (bo_ranges_overlap(&b->reads[i], &a->write))
+         return true;
+
+   for (unsigned i = 0; i < a->num_reads; i++)
+      if (bo_ranges_overlap(&b->write, &a->reads[i]))
+         return true;
+
+   return bo_ranges_overlap(&b->write, &a->write);
+}
+
+static void
+set_further6(struct etna_vip_instruction *instruction, uint32_t value)
+{
+   struct etna_bo *bo = instruction->configs[0];
+
+   etna_bo_cpu_prep(bo, DRM_ETNA_PREP_WRITE);
+   struct etna_nn_params *map = etna_bo_map(bo);
+   map->further6 = value;
+   etna_bo_cpu_fini(bo);
+}
+
+/*
+ * HW_V83 (v8 NN) job overlap.
+ *
+ * Instruction address + 1 lets the NN engine start the next job before this
+ * one has finished; address + 0 followed by 0x10a4 = 0 makes it wait. Word 31
+ * of the descriptor (further6) tells a job what to wait for. In the vendor
+ * network binaries (1003 NN jobs) bit 12 is set exactly on the jobs that read
+ * the previous NN job's output, and bit 11 on the first job after a non-NN
+ * operation and on jobs that read the outputs of both N-1 and N-2 while N-1
+ * overlapped. On the A733 bit 2 (Mesa's historic 0x4) must stay set: every
+ * value without it hung the NPU on every job.
+ *
+ * Measured on the A733 with every job overlapped: further6 0x4 gives a
+ * different, wrong MobileNetV2 result on every invoke; 0x1004 gives the
+ * correct one on every invoke and is faster than running the jobs one after
+ * another (6.32 ms against 6.51 ms).
+ *
+ * The rule here:
+ *  - overlap consecutive NN jobs; the last NN job before a TP/CPU operation
+ *    or the end of the batch uses address + 0, after which every earlier job
+ *    has finished;
+ *  - a job that depends on the previous one (RAW, WAR or WAW, by BO byte
+ *    range) gets bit 12, so it starts after the previous job has finished;
+ *  - a job that depends on an older job k that may still be running (job
+ *    k + 1 neither had bit 12 nor followed an address + 0) ends the overlap
+ *    before it: the previous job uses address + 0. With
+ *    ETNA_MESA_DEBUG=npu_wait_older it keeps the overlap and gets bits 11
+ *    and 12 instead (not yet tested on hardware);
+ *  - independent jobs keep 0x4.
+ *
+ * ETNA_MESA_DEBUG=npu_serial (and npu_no_batching) run every job with
+ * address + 0; npu_parallel keeps address + 1 on every job with 0x4.
+ */
+#define NN_FURTHER6_V83          0x00000004
+#define NN_FURTHER6_WAIT_OLDER   BITFIELD_BIT(11)
+#define NN_FURTHER6_WAIT_PREV    BITFIELD_BIT(12)
+
+void
+etna_ml_nn_plan_overlap(struct etna_ml_subgraph *subgraph)
+{
+   struct etna_core_info *info = etna_gpu_get_core_info(subgraph->screen->npu);
+   unsigned n = util_dynarray_num_elements(&subgraph->operations, struct etna_vip_instruction);
+   struct etna_vip_instruction *ops = util_dynarray_begin(&subgraph->operations);
+
+   if (subgraph->screen->specs.nn_core_version != 8 ||
+       !etna_core_has_feature(info, ETNA_FEATURE_FP_INIMAGE_POST_SCALE))
+      return;
+
+   if (DBG_ENABLED(ETNA_DBG_NPU_SERIAL | ETNA_DBG_NPU_NO_BATCHING | ETNA_DBG_NPU_PARALLEL))
+      return;
+
+   /* started_after_prev[i]: job i - 1 has finished when job i starts. */
+   bool *started_after_prev = calloc(n, sizeof(*started_after_prev));
+   if (!started_after_prev)
+      return;
+
+   /* Every job up to and including this one has finished. */
+   int finished = -1;
+
+   for (unsigned i = 0; i < n; i++) {
+      if (ops[i].type != ETNA_JOB_TYPE_NN) {
+         finished = i;
+         continue;
+      }
+
+      if (i == 0 || ops[i - 1].type != ETNA_JOB_TYPE_NN) {
+         started_after_prev[i] = true;
+         continue;
+      }
+
+      bool dep_prev = nn_job_depends(&ops[i - 1], &ops[i]);
+      bool dep_older = false;
+      for (int k = finished + 1; k < (int)i - 1 && !dep_older; k++)
+         dep_older = !started_after_prev[k + 1] && nn_job_depends(&ops[k], &ops[i]);
+
+      uint32_t further6 = NN_FURTHER6_V83;
+
+      if (dep_older && !DBG_ENABLED(ETNA_DBG_NPU_WAIT_OLDER)) {
+         ops[i - 1].nn_overlap = false;
+         started_after_prev[i] = true;
+         finished = i - 1;
+      } else if (dep_older) {
+         ops[i - 1].nn_overlap = true;
+         further6 |= NN_FURTHER6_WAIT_OLDER | NN_FURTHER6_WAIT_PREV;
+         started_after_prev[i] = true;
+         finished = i - 1;
+      } else {
+         ops[i - 1].nn_overlap = true;
+         if (dep_prev) {
+            further6 |= NN_FURTHER6_WAIT_PREV;
+            started_after_prev[i] = true;
+         }
+      }
+
+      if (further6 != NN_FURTHER6_V83)
+         set_further6(&ops[i], further6);
+
+      ML_DBG("nn overlap: job %u depends on prev %d older %d, further6 0x%04x, job %u overlap %d\n",
+             i, dep_prev, dep_older, further6, i - 1, ops[i - 1].nn_overlap);
+   }
+
+   free(started_after_prev);
 }
 
 void
@@ -1396,15 +1568,11 @@ etna_ml_emit_operation_nn(struct pipe_context *pctx,
       etna_set_state(stream, VIVS_GL_OCB_REMAP_END, 0x0);
       etna_set_state(stream, VIVS_GL_NN_CONFIG, 0x0493e040);
       etna_set_state(stream, 0x03968, 0x00451440);
-      /* Bit 0 of the instruction address lets the NN engine start this job
-       * while the previous one is still running. Every job here reads the
-       * output of an earlier one, so that is only safe with
-       * ETNA_MESA_DEBUG=npu_parallel. On the A733 the overlap made
-       * MobileNetV2 read stale activations: a different result on every
-       * invoke (cosine 0.993-0.999 against the CPU, converging over
-       * repeated invokes). The vendor uses the same "address + 0, then
-       * 0x10a4 = 0" sequence for its FP32-output convolutions. */
-      unsigned inst_offset = DBG_ENABLED(ETNA_DBG_NPU_PARALLEL) ? 1 : 0;
+      /* Bit 0 of the instruction address lets the NN engine start the
+       * next job while this one is still running; etna_ml_nn_plan_overlap()
+       * decides where that is safe. Otherwise "address + 0, then
+       * 0x10a4 = 0", as the vendor does before a non-NN operation. */
+      unsigned inst_offset = (DBG_ENABLED(ETNA_DBG_NPU_PARALLEL) || operation->nn_overlap) ? 1 : 0;
       etna_set_state_reloc(stream, VIVS_PS_NN_INST_ADDR, &(struct etna_reloc) {
          .bo = operation->configs[0],
          .flags = ETNA_RELOC_READ,
