@@ -1378,11 +1378,22 @@ etna_ml_emit_operation_nn(struct pipe_context *pctx,
       etna_set_state(stream, VIVS_GL_OCB_REMAP_END, 0x0);
       etna_set_state(stream, VIVS_GL_NN_CONFIG, 0x0493e040);
       etna_set_state(stream, 0x03968, 0x00451440);
+      /* Bit 0 of the instruction address lets the NN engine start this job
+       * while the previous one is still running. Every job here reads the
+       * output of an earlier one, so that is only safe with
+       * ETNA_MESA_DEBUG=npu_parallel. On the A733 the overlap made
+       * MobileNetV2 read stale activations: a different result on every
+       * invoke (cosine 0.993-0.999 against the CPU, converging over
+       * repeated invokes). The vendor uses the same "address + 0, then
+       * 0x10a4 = 0" sequence for its FP32-output convolutions. */
+      unsigned inst_offset = DBG_ENABLED(ETNA_DBG_NPU_PARALLEL) ? 1 : 0;
       etna_set_state_reloc(stream, VIVS_PS_NN_INST_ADDR, &(struct etna_reloc) {
          .bo = operation->configs[0],
          .flags = ETNA_RELOC_READ,
-         .offset = 1,
+         .offset = inst_offset,
       });
+      if (!inst_offset)
+         etna_set_state(stream, VIVS_PS_UNK10A4, 0x0);
       return;
    }
 
