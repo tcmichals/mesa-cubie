@@ -110,6 +110,8 @@ struct etna_operation {
    bool relu;
 
    unsigned stride;
+   unsigned padding_top;
+   unsigned padding_left;
 
    unsigned input_tensors[MAX_TENSORS];
    unsigned input_count;

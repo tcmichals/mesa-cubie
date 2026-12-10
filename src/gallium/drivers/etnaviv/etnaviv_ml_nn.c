@@ -571,6 +571,8 @@ etna_ml_lower_convolution(struct etna_ml_subgraph *subgraph,
                              poperation->conv.padding_left > 0 ||
                              poperation->conv.padding_right > 0;
    operation->stride = poperation->conv.stride_x;
+   operation->padding_top = poperation->conv.padding_top;
+   operation->padding_left = poperation->conv.padding_left;
 
    operation->input_count = 1;
    operation->input_width = poperation->input_tensors[0]->dims[1];
@@ -1156,6 +1158,22 @@ create_nn_config(struct etna_ml_subgraph *subgraph, const struct etna_operation 
          map->in_image_y_offset_bit_3 = 0x1;
          map->unused7_2 = nn_core_version == 8;
          map->unused7_3 = nn_core_version == 8;
+      } else if (nn_core_version == 8 && operation->stride == 2 &&
+                 operation->pooling_first_pixel &&
+                 operation->padding_top == 1 && operation->padding_left == 1) {
+         /* Stride 2 runs as a stride-1 job that keeps the first pixel of
+          * every 2x2 block, so the image has to start padding_top pixels
+          * before the input. With an even input size TFLite puts all of the
+          * SAME padding at the bottom/right (padding_top 0, offset 0); with
+          * an odd size (e.g. 75x75 and 19x19 in SSD MobileNet) a 3x3 kernel
+          * starts one pixel early. Only this case is tested (5x5 kernels
+          * would need offset -2). */
+         map->in_image_x_offset = 0x7;
+         map->in_image_y_offset = 0x7;
+         map->in_image_x_offset_bit_3 = 0x1;
+         map->in_image_y_offset_bit_3 = 0x1;
+         map->unused7_2 = 1;
+         map->unused7_3 = 1;
       }
    }
 
