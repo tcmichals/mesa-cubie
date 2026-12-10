@@ -55,3 +55,6 @@ etna_ml_emit_operation_tp(struct pipe_context *pctx,
 void
 etna_ml_execute_operation_tp_cpu(struct pipe_context *pctx,
                                  struct etna_vip_instruction *operation);
+
+void
+etna_ml_transpose_2d_u8(const uint8_t *src, uint8_t *dst, unsigned rows, unsigned cols);

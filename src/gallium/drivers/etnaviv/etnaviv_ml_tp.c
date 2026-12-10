@@ -1472,8 +1472,8 @@ etna_ml_emit_operation_tp(struct pipe_context *pctx,
    etna_set_state(stream, VIVS_PS_UNK10A4, parallel ? idx + 1 : 0x0);
 }
 
-static void
-transpose_2d_u8(const uint8_t *src, uint8_t *dst, unsigned rows, unsigned cols)
+void
+etna_ml_transpose_2d_u8(const uint8_t *src, uint8_t *dst, unsigned rows, unsigned cols)
 {
    /* Transpose rows x cols -> cols x rows in cached RAM */
    unsigned r = 0;
@@ -1577,11 +1577,11 @@ etna_ml_execute_operation_tp_cpu(struct pipe_context *pctx,
    switch (operation->tp_type) {
    case ETNA_ML_TP_TRANSPOSE:
       /* NHWC [N][C] -> NCHW [C][N] */
-      transpose_2d_u8(src, dst, N, C);
+      etna_ml_transpose_2d_u8(src, dst, N, C);
       break;
    case ETNA_ML_TP_DETRANSPOSE:
       /* NCHW [C][N] -> NHWC [N][C] */
-      transpose_2d_u8(src, dst, C, N);
+      etna_ml_transpose_2d_u8(src, dst, C, N);
       break;
    case ETNA_ML_TP_RESHUFFLE: {
       unsigned S = operation->tp_cpu.stride;

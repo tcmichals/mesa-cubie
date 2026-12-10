@@ -487,7 +487,47 @@ lower_operations(struct etna_ml_subgraph *subgraph,
             break;
          }
          case PIPE_ML_OPERATION_TYPE_RESHAPE: {
-            add_bypass(poperation, input_tensors[0], operation, etna_operations);
+            struct etna_ml_tensor *in = etna_ml_get_tensor(subgraph, input_tensors[0]);
+
+            if (in->act_layout == ETNA_ML_LAYOUT_NCHW &&
+                is_3d(poperation->input_tensors[0]) &&
+                !etna_ml_find_consumer(poperations, count, poperation->output_tensors[0]->index)) {
+               /* Output of the subgraph only: keep the NCHW bytes and let
+                * etna_ml_subgraph_read_outputs() detranspose them with the
+                * input's dimensions while copying them out. That avoids a
+                * CPU-staged job, and so a flush and wait, in the middle of
+                * the graph. */
+               add_bypass(poperation, input_tensors[0], operation, etna_operations);
+
+               struct etna_ml_tensor *out = etna_ml_get_tensor(subgraph, poperation->output_tensors[0]->index);
+               memcpy(out->dims, poperation->input_tensors[0]->dims, sizeof(out->dims));
+               out->exp_layout = ETNA_ML_LAYOUT_NHWC;
+               out->act_layout = ETNA_ML_LAYOUT_NCHW;
+            } else if (in->act_layout == ETNA_ML_LAYOUT_NCHW &&
+                       is_3d(poperation->input_tensors[0])) {
+               /* A reshape is defined on the channels-last element order, so
+                * channels-first data (the output of an NN job) has to be
+                * detransposed first. SSD MobileNet reshapes its 19x19x12 box
+                * predictor outputs to 1083x4 this way; relabelling the NCHW
+                * bytes scrambled every box. */
+               ML_DBG("Detranspose before reshape of NCHW data.\n");
+               struct etna_operation *detranspose = calloc(1, sizeof(*detranspose));
+               etna_ml_lower_detranspose(subgraph, poperation->input_tensors[0], detranspose);
+               detranspose->input_tensors[0] = input_tensors[0];
+               detranspose->output_tensors[0] = etna_ml_allocate_tensor(subgraph);
+               list_addtail(&detranspose->link, etna_operations);
+
+               struct etna_ml_tensor *nhwc = etna_ml_get_tensor(subgraph, detranspose->output_tensors[0]);
+               nhwc->exp_layout = ETNA_ML_LAYOUT_NHWC;
+               nhwc->act_layout = ETNA_ML_LAYOUT_NHWC;
+
+               add_bypass(poperation, detranspose->output_tensors[0], operation, etna_operations);
+
+               struct etna_ml_tensor *out = etna_ml_get_tensor(subgraph, poperation->output_tensors[0]->index);
+               out->exp_layout = ETNA_ML_LAYOUT_NHWC;
+               out->act_layout = ETNA_ML_LAYOUT_NHWC;
+            } else
+               add_bypass(poperation, input_tensors[0], operation, etna_operations);
             break;
          }
          case PIPE_ML_OPERATION_TYPE_RELU: {
@@ -577,6 +617,8 @@ lower_operations(struct etna_ml_subgraph *subgraph,
 
       for (int i = 0; i < poperation->output_count; i++) {
          struct etna_ml_tensor *tensor = etna_ml_get_tensor(subgraph, poperation->output_tensors[i]->index);
+         if (!tensor->dims[0])
+            memcpy(tensor->dims, poperation->output_tensors[i]->dims, sizeof(tensor->dims));
          if (tensor->exp_layout == ETNA_ML_LAYOUT_ANY &&
              tensor->act_layout == ETNA_ML_LAYOUT_ANY) {
             ML_DBG("Copying layout to output tensor %d.\n", poperation->output_tensors[i]->index);
@@ -594,6 +636,7 @@ lower_operations(struct etna_ml_subgraph *subgraph,
             detranspose->input_tensors[0] = operation->output_tensors[i];
             detranspose->output_tensors[0] = poperation->output_tensors[i]->index;
             list_addtail(&detranspose->link, etna_operations);
+            tensor->act_layout = tensor->exp_layout;
          }
       }
    }
@@ -1152,13 +1195,38 @@ etna_ml_subgraph_read_outputs(struct pipe_context *context, struct pipe_ml_subgr
    }
 
    for (int i = 0; i < outputs_count; i++) {
-      struct pipe_resource *res = etna_ml_get_resource(subgraph, output_idxs[i]);
+      struct etna_ml_tensor *tensor = etna_ml_get_tensor(subgraph, output_idxs[i]);
+      struct pipe_resource *res = tensor->resource;
+
+      if (tensor->exp_layout == ETNA_ML_LAYOUT_NHWC &&
+          tensor->act_layout == ETNA_ML_LAYOUT_NCHW &&
+          tensor->dims[1] > 1 && tensor->dims[2] > 1 && tensor->dims[3] > 1) {
+         /* Still in the NN engine's channels-first order: a subgraph output
+          * that is also consumed inside the subgraph (it gets no detranspose
+          * job), or a reshape of NCHW data (dims are those of the reshape
+          * input). The CPU consumer expects NHWC. */
+         unsigned h = tensor->dims[1], w = tensor->dims[2], c = tensor->dims[3];
+         uint8_t bias = is_signed[i] ? 128 : 0;
+         uint8_t *dst = outputs[i];
+         /* The buffer is write-combined: read it once, sequentially, into
+          * cached memory before the strided transpose. */
+         uint8_t *src = malloc(h * w * c);
+         assert(src);
+         pipe_buffer_read(context, res, tensor->offset, h * w * c, src);
+         etna_ml_transpose_2d_u8(src, dst, c, h * w);
+         if (bias)
+            for (unsigned k = 0; k < h * w * c; k++)
+               dst[k] -= bias;
+         free(src);
+         continue;
+      }
+
       if (is_signed[i]) {
          struct pipe_transfer *src_transfer;
          uint8_t *src_map;
          src_map = (uint8_t *) pipe_buffer_map_range(context,
                                                      res,
-                                                     0, pipe_buffer_size(res),
+                                                     tensor->offset, tensor->size,
                                                      PIPE_MAP_READ,
                                                      &src_transfer);
          assert(src_map);
@@ -1167,7 +1235,7 @@ etna_ml_subgraph_read_outputs(struct pipe_context *context, struct pipe_ml_subgr
          }
          pipe_buffer_unmap(context, src_transfer);
       } else {
-         pipe_buffer_read(context, res, 0, etna_ml_get_size(subgraph, output_idxs[i]), outputs[i]);
+         pipe_buffer_read(context, res, tensor->offset, tensor->size, outputs[i]);
       }
    }
 }
