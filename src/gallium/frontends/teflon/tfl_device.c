@@ -264,6 +264,10 @@ fill_operation(struct teflon_delegate *delegate, TfLiteContext *tf_context, TfLi
 
       operation->type = PIPE_ML_OPERATION_TYPE_POOLING;
 
+      /* No driver applies a fused activation to pooling. */
+      if (params->activation != kTfLiteActNone)
+         return false;
+
       /* Skip setting operation->pooling.type for PIPE_ML_POOLING_TYPE_AVG==0 */
       operation->pooling.filter_height = params->filter_height;
       operation->pooling.filter_width = params->filter_width;

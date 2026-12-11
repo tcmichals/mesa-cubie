@@ -365,6 +365,7 @@ lower_operations(struct etna_ml_subgraph *subgraph,
          enum etna_ml_tensor_layout operation_layout = ETNA_ML_LAYOUT_ANY;
 
          if (poperation->type == PIPE_ML_OPERATION_TYPE_CONVOLUTION ||
+             poperation->type == PIPE_ML_OPERATION_TYPE_POOLING ||
              poperation->type == PIPE_ML_OPERATION_TYPE_FULLY_CONNECTED ||
              poperation->type == PIPE_ML_OPERATION_TYPE_CONCATENATION ||
              mixed_layouts)
@@ -482,6 +483,57 @@ lower_operations(struct etna_ml_subgraph *subgraph,
             operation->input_tensors[0] = input_tensors[0];
             operation->output_tensors[0] = poperation->output_tensors[0]->index;
             list_addtail(&operation->link, etna_operations);
+            break;
+         }
+         case PIPE_ML_OPERATION_TYPE_POOLING: {
+            /* Average pooling without padding is a depthwise convolution
+             * whose weights are all 1/(filter area). */
+            struct pipe_tensor *in = poperation->input_tensors[0];
+            unsigned fh = poperation->pooling.filter_height;
+            unsigned fw = poperation->pooling.filter_width;
+            unsigned channels = in->dims[3];
+            struct pipe_tensor weights = {
+               .dims = { 1, fh, fw, channels },
+               .scale = 1.0f / (fh * fw),
+               .type_size = 1,
+            };
+            struct pipe_tensor bias = {
+               .dims = { channels, 1, 1, 1 },
+               .scale = in->scale * weights.scale,
+               .type_size = 4,
+            };
+            struct pipe_ml_operation conv = {
+               .type = PIPE_ML_OPERATION_TYPE_CONVOLUTION,
+               .input_count = 1,
+               .input_tensors = poperation->input_tensors,
+               .output_count = 1,
+               .output_tensors = poperation->output_tensors,
+            };
+            bool global = poperation->output_tensors[0]->dims[1] == 1 &&
+                          poperation->output_tensors[0]->dims[2] == 1;
+
+            weights.data = malloc(fh * fw * channels);
+            bias.data = calloc(channels, sizeof(int32_t));
+            assert(weights.data && bias.data);
+            memset(weights.data, 1, fh * fw * channels);
+
+            conv.conv.weight_tensor = &weights;
+            conv.conv.bias_tensor = &bias;
+            conv.conv.depthwise = true;
+            conv.conv.pointwise = fh == 1 && fw == 1;
+            conv.conv.stride_x = global ? 1 : poperation->pooling.stride_x;
+            conv.conv.stride_y = global ? 1 : poperation->pooling.stride_y;
+            conv.conv.dilation_width_factor = 1;
+            conv.conv.dilation_height_factor = 1;
+
+            ML_DBG("Adding average pooling as a depthwise convolution.\n");
+            etna_ml_lower_convolution(subgraph, &conv, operation);
+            free(weights.data);
+            free(bias.data);
+            operation->input_tensors[0] = input_tensors[0];
+            operation->output_tensors[0] = poperation->output_tensors[0]->index;
+            list_addtail(&operation->link, etna_operations);
+            etna_ml_copy_layout(subgraph, operation->output_tensors[0], operation->input_tensors[0]);
             break;
          }
          case PIPE_ML_OPERATION_TYPE_FULLY_CONNECTED: {
@@ -745,6 +797,7 @@ count_tensors(const struct pipe_ml_operation *poperations,
       case PIPE_ML_OPERATION_TYPE_ABSOLUTE:
       case PIPE_ML_OPERATION_TYPE_LOGISTIC:
       case PIPE_ML_OPERATION_TYPE_TRANSPOSE:
+      case PIPE_ML_OPERATION_TYPE_POOLING:
          break;
       default:
          UNREACHABLE("Unsupported ML operation type");
@@ -897,6 +950,33 @@ etna_ml_operation_supported(struct pipe_ml_device *pdevice,
                      operation->pad.after_y <= 2 &&
                      operation->pad.before_z <= 2 &&
                      operation->pad.after_z <= 2;
+         break;
+      }
+      case PIPE_ML_OPERATION_TYPE_POOLING: {
+         struct pipe_tensor *in = operation->input_tensors[0];
+         struct pipe_tensor *out = operation->output_tensors[0];
+         bool global = out->dims[1] == 1 && out->dims[2] == 1 &&
+                       operation->pooling.filter_height == in->dims[1] &&
+                       operation->pooling.filter_width == in->dims[2];
+
+         /* Average pooling as a depthwise convolution (lower_operations()):
+          * only where every window is whole (no padding, which TFLite
+          * averages over the valid pixels only), as one window over the
+          * whole input (global average pooling, MobileNet) or with stride 1.
+          * Measured on the HW_V83 NN engine only. */
+         supported = screen->specs.nn_core_version >= 8 &&
+                     operation->pooling.type == PIPE_ML_POOLING_TYPE_AVG &&
+                     operation->pooling.padding_top == 0 &&
+                     operation->pooling.padding_bottom == 0 &&
+                     operation->pooling.padding_left == 0 &&
+                     operation->pooling.padding_right == 0 &&
+                     operation->pooling.filter_height <= 15 &&
+                     operation->pooling.filter_width <= 15 &&
+                     (global || (operation->pooling.stride_x == 1 &&
+                                 operation->pooling.stride_y == 1)) &&
+                     in->dims[3] == out->dims[3] &&
+                     tensor_quantization_supported(in) &&
+                     tensor_quantization_supported(out);
          break;
       }
       case PIPE_ML_OPERATION_TYPE_FULLY_CONNECTED: {
