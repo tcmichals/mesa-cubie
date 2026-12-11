@@ -56,5 +56,15 @@ void
 etna_ml_execute_operation_tp_cpu(struct pipe_context *pctx,
                                  struct etna_vip_instruction *operation);
 
+unsigned
+etna_ml_tp_cpu_input_size(const struct etna_vip_instruction *operation);
+
+unsigned
+etna_ml_tp_cpu_output_size(const struct etna_vip_instruction *operation);
+
+void
+etna_ml_tp_cpu_run(const struct etna_vip_instruction *operation,
+                   const uint8_t *src, uint8_t *dst);
+
 void
 etna_ml_transpose_2d_u8(const uint8_t *src, uint8_t *dst, unsigned rows, unsigned cols);

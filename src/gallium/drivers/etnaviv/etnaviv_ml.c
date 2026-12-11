@@ -961,6 +961,7 @@ etna_ml_subgraph_create(struct pipe_ml_device *pdevice,
       return NULL;
    memset(util_dynarray_begin(&subgraph->tensors), 0, subgraph->tensors.size);
 
+   subgraph->first_internal_tensor = tensor_count;
    lower_operations(subgraph, poperations, count, &operations);
 
    list_for_each_entry(struct etna_operation, operation, &operations, link) {
@@ -1067,6 +1068,233 @@ close_batch(struct pipe_context *pctx)
    ctx->dirty = 0;
 }
 
+static void
+reset_input_staging(struct etna_ml_subgraph *subgraph)
+{
+   unsigned n_ops = util_dynarray_num_elements(&subgraph->operations, struct etna_vip_instruction);
+
+   if (subgraph->staging.job_bufs)
+      for (unsigned k = 0; k < n_ops; k++)
+         free(subgraph->staging.job_bufs[k]);
+   if (subgraph->staging.input_bufs)
+      for (unsigned i = 0; i < subgraph->staging.inputs_count; i++)
+         free(subgraph->staging.input_bufs[i]);
+   free(subgraph->staging.job_bufs);
+   free(subgraph->staging.input_bufs);
+   free(subgraph->staging.input_idxs);
+   free(subgraph->staging.write_input);
+   memset(&subgraph->staging, 0, sizeof(subgraph->staging));
+
+   util_dynarray_foreach(&subgraph->operations, struct etna_vip_instruction, operation) {
+      operation->cpu_staged = false;
+      operation->cpu_staged_write = false;
+   }
+}
+
+/* Does a tensor of the TFLite graph, other than skip_idx, use this resource?
+ * Then the data must be in the NPU buffer even if no NPU job reads it (a
+ * reshape of a subgraph input that is also a subgraph output, a concat). */
+static bool
+resource_has_graph_tensor(struct etna_ml_subgraph *subgraph, struct pipe_resource *res,
+                          unsigned skip_idx)
+{
+   unsigned n = MIN2(subgraph->first_internal_tensor,
+                     util_dynarray_num_elements(&subgraph->tensors, struct etna_ml_tensor *));
+
+   for (unsigned j = 0; j < n; j++) {
+      struct etna_ml_tensor *t = *util_dynarray_element(&subgraph->tensors, struct etna_ml_tensor *, j);
+      if (j != skip_idx && t && t->resource == res)
+         return true;
+   }
+   return false;
+}
+
+static bool
+instruction_reads_resource(const struct etna_vip_instruction *operation, struct pipe_resource *res)
+{
+   if (operation->input == res)
+      return true;
+
+   struct etna_bo *bo = etna_buffer_resource(res)->bo;
+   for (unsigned r = 0; r < operation->num_reads; r++)
+      if (operation->reads[r].bo == bo)
+         return true;
+
+   return false;
+}
+
+/* Without TP units the transposes and reshuffles run on the CPU, each one
+ * reading and writing uncached NPU buffers, and the first ones sit between
+ * the input copy and the first NN job. Those that only depend on subgraph
+ * inputs are done while the inputs are copied in, on cached memory, and only
+ * the data that an NPU job or the subgraph output reads is written to the NPU
+ * buffers (for MobileNet: the reshuffled input, not the raw and transposed
+ * copies). */
+static void
+plan_input_staging(struct etna_ml_subgraph *subgraph, unsigned tp_core_count,
+                   unsigned inputs_count, unsigned input_idxs[])
+{
+   unsigned n_ops = util_dynarray_num_elements(&subgraph->operations, struct etna_vip_instruction);
+   struct etna_vip_instruction *ops = util_dynarray_begin(&subgraph->operations);
+   struct staged_buf {
+      struct pipe_resource *res;
+      unsigned offset;
+      unsigned size;
+      int producer; /* instruction index, or -1 - input */
+      unsigned staged_readers;
+      bool needed;
+      bool valid;
+   } *bufs = calloc(inputs_count + n_ops, sizeof(*bufs));
+   unsigned n = 0;
+
+   reset_input_staging(subgraph);
+   subgraph->staging.inputs_count = inputs_count;
+   subgraph->staging.input_idxs = calloc(inputs_count, sizeof(unsigned));
+   subgraph->staging.write_input = calloc(inputs_count, sizeof(bool));
+   subgraph->staging.input_bufs = calloc(inputs_count, sizeof(uint8_t *));
+   subgraph->staging.job_bufs = calloc(n_ops, sizeof(uint8_t *));
+   assert(bufs && subgraph->staging.input_idxs && subgraph->staging.write_input &&
+          subgraph->staging.input_bufs && subgraph->staging.job_bufs);
+
+   for (unsigned i = 0; i < inputs_count; i++) {
+      struct etna_ml_tensor *tensor = etna_ml_get_tensor(subgraph, input_idxs[i]);
+
+      subgraph->staging.input_idxs[i] = input_idxs[i];
+      bufs[n++] = (struct staged_buf) {
+         .res = tensor->resource, .offset = tensor->offset, .size = tensor->size,
+         .producer = -1 - (int)i, .valid = true,
+      };
+   }
+
+   for (unsigned k = 0; k < n_ops; k++) {
+      struct etna_vip_instruction *operation = &ops[k];
+      int src = -1;
+
+      if (tp_core_count == 0 && operation->type == ETNA_JOB_TYPE_TP &&
+          (operation->tp_type == ETNA_ML_TP_TRANSPOSE ||
+           operation->tp_type == ETNA_ML_TP_DETRANSPOSE ||
+           operation->tp_type == ETNA_ML_TP_RESHUFFLE)) {
+         unsigned in_size = etna_ml_tp_cpu_input_size(operation);
+
+         for (unsigned b = 0; b < n && src < 0; b++)
+            if (bufs[b].valid && bufs[b].res == operation->input &&
+                bufs[b].offset == operation->input_offset && bufs[b].size == in_size)
+               src = b;
+      }
+
+      if (src >= 0) {
+         operation->cpu_staged = true;
+         operation->cpu_staged_src = bufs[src].producer;
+         bufs[src].staged_readers++;
+         subgraph->staging.job_bufs[k] = malloc(etna_ml_tp_cpu_output_size(operation));
+         assert(subgraph->staging.job_bufs[k]);
+         bufs[n++] = (struct staged_buf) {
+            .res = operation->output, .offset = operation->output_offset,
+            .size = etna_ml_tp_cpu_output_size(operation),
+            .producer = k, .valid = true,
+         };
+         continue;
+      }
+
+      for (unsigned b = 0; b < n; b++) {
+         if (instruction_reads_resource(operation, bufs[b].res))
+            bufs[b].needed = true;
+         if (operation->output == bufs[b].res) {
+            /* Written on the NPU: later jobs must not take it from the CPU copy. */
+            bufs[b].needed = true;
+            bufs[b].valid = false;
+         }
+      }
+   }
+
+   for (unsigned b = 0; b < n; b++) {
+      bool write = bufs[b].needed || bufs[b].staged_readers == 0;
+
+      if (bufs[b].producer < 0) {
+         unsigned i = -1 - bufs[b].producer;
+         write |= resource_has_graph_tensor(subgraph, bufs[b].res, input_idxs[i]);
+         subgraph->staging.write_input[i] = write;
+      } else {
+         struct etna_vip_instruction *operation = &ops[bufs[b].producer];
+         write |= !operation->tp_cpu.output_internal ||
+                  resource_has_graph_tensor(subgraph, bufs[b].res, ~0u);
+         operation->cpu_staged_write = write;
+      }
+   }
+
+   ML_DBG("Input staging:");
+   for (unsigned k = 0; k < n_ops; k++)
+      if (ops[k].cpu_staged)
+         ML_DBG(" job %u (tp %d, from %d%s)", k, ops[k].tp_type, ops[k].cpu_staged_src,
+                ops[k].cpu_staged_write ? ", written" : "");
+   for (unsigned i = 0; i < inputs_count; i++)
+      ML_DBG(" input %u%s", i, subgraph->staging.write_input[i] ? " written" : " not written");
+   ML_DBG("\n");
+
+   free(bufs);
+   subgraph->staging.planned = true;
+}
+
+static void
+write_input(struct pipe_context *pctx, struct etna_ml_subgraph *subgraph, unsigned i,
+            const uint8_t *data)
+{
+   struct etna_ml_tensor *tensor = etna_ml_get_tensor(subgraph, subgraph->staging.input_idxs[i]);
+
+   pipe_buffer_write(pctx, tensor->resource, tensor->offset, tensor->size, data);
+}
+
+static void
+stage_inputs(struct pipe_context *pctx, struct etna_ml_subgraph *subgraph,
+             void *inputs[], bool is_signed[])
+{
+   unsigned n_ops = util_dynarray_num_elements(&subgraph->operations, struct etna_vip_instruction);
+   struct etna_vip_instruction *ops = util_dynarray_begin(&subgraph->operations);
+   const uint8_t **input_data = alloca(subgraph->staging.inputs_count * sizeof(*input_data));
+
+   for (unsigned i = 0; i < subgraph->staging.inputs_count; i++) {
+      struct etna_ml_tensor *tensor = etna_ml_get_tensor(subgraph, subgraph->staging.input_idxs[i]);
+      const uint8_t *src = inputs[i];
+
+      if (is_signed[i]) {
+         /* The NPU works on unsigned data: move the zero point by 128. */
+         uint8_t *buf = subgraph->staging.input_bufs[i];
+
+         if (!buf) {
+            buf = subgraph->staging.input_bufs[i] = malloc(tensor->size);
+            assert(buf);
+         }
+         for (unsigned k = 0; k < tensor->size; k++)
+            buf[k] = src[k] ^ 0x80;
+         src = buf;
+      }
+
+      input_data[i] = src;
+      if (subgraph->staging.write_input[i])
+         write_input(pctx, subgraph, i, src);
+   }
+
+   for (unsigned k = 0; k < n_ops; k++) {
+      struct etna_vip_instruction *operation = &ops[k];
+      const uint8_t *src;
+
+      if (!operation->cpu_staged)
+         continue;
+
+      if (operation->cpu_staged_src < 0)
+         src = input_data[-1 - operation->cpu_staged_src];
+      else
+         src = subgraph->staging.job_bufs[operation->cpu_staged_src];
+
+      etna_ml_tp_cpu_run(operation, src, subgraph->staging.job_bufs[k]);
+
+      if (operation->cpu_staged_write)
+         pipe_buffer_write(pctx, operation->output, operation->output_offset,
+                           etna_ml_tp_cpu_output_size(operation),
+                           subgraph->staging.job_bufs[k]);
+   }
+}
+
 void
 etna_ml_subgraph_invoke(struct pipe_context *pctx, struct pipe_ml_subgraph *psubgraph,
                         unsigned inputs_count, unsigned input_idxs[], void *inputs[],
@@ -1083,25 +1311,22 @@ etna_ml_subgraph_invoke(struct pipe_context *pctx, struct pipe_ml_subgraph *psub
 
    bool has_gpu_cmds = false;
 
-   for (int i = 0; i < inputs_count; i++) {
-      struct etna_ml_tensor *tensor = etna_ml_get_tensor(subgraph, input_idxs[i]);
-      if (is_signed[i]) {
-         struct pipe_transfer *dst_transfer;
-         const uint8_t *src = inputs[i];
-         uint8_t *dst_map;
-         dst_map = pipe_buffer_map_range(pctx, tensor->resource, tensor->offset, tensor->size, PIPE_MAP_WRITE, &dst_transfer);
-         assert(dst_map);
-         for (unsigned k = 0; k < tensor->size; k++) {
-            dst_map[k] = src[k] + 128;
-         }
-         pipe_buffer_unmap(pctx, dst_transfer);
-      } else {
-         pipe_buffer_write(pctx, tensor->resource, tensor->offset, tensor->size, inputs[i]);
-      }
-   }
+   bool replan = !subgraph->staging.planned ||
+                 subgraph->staging.inputs_count != inputs_count;
+   for (unsigned i = 0; !replan && i < inputs_count; i++)
+      replan = subgraph->staging.input_idxs[i] != input_idxs[i];
+   if (replan)
+      plan_input_staging(subgraph, tp_core_count, inputs_count, input_idxs);
+
+   stage_inputs(pctx, subgraph, inputs, is_signed);
 
    static unsigned i = 0;
    util_dynarray_foreach(&subgraph->operations, struct etna_vip_instruction, operation) {
+
+      if (operation->cpu_staged) {
+         i++;
+         continue;
+      }
 
       if (DBG_ENABLED(ETNA_DBG_DUMP_SHADERS)) {
          struct pipe_transfer *transfer = NULL;
@@ -1311,6 +1536,8 @@ void
 etna_ml_subgraph_destroy(struct pipe_ml_device *pdevice, struct pipe_ml_subgraph *psubgraph)
 {
    struct etna_ml_subgraph *subgraph = (struct etna_ml_subgraph *)(psubgraph);
+
+   reset_input_staging(subgraph);
 
    util_dynarray_foreach(&subgraph->operations, struct etna_vip_instruction, operation) {
       for (unsigned j = 0; j < MAX_CONFIG_BOS && operation->configs[j]; j++)

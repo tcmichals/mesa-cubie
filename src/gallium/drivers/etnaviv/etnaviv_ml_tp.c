@@ -1352,6 +1352,8 @@ etna_ml_compile_operation_tp(struct etna_ml_subgraph *subgraph,
       instruction->tp_cpu.weight_width = operation->weight_width;
       instruction->tp_cpu.padding_same = operation->padding_same;
       instruction->tp_cpu.input_zero_point = operation->input_zero_point;
+      instruction->tp_cpu.output_internal =
+         operation->output_tensors[0] >= subgraph->first_internal_tensor;
       return;
    }
 
@@ -1478,6 +1480,28 @@ etna_ml_transpose_2d_u8(const uint8_t *src, uint8_t *dst, unsigned rows, unsigne
    /* Transpose rows x cols -> cols x rows in cached RAM */
    unsigned r = 0;
 #if defined(__aarch64__)
+   if (cols == 3) {
+      /* Interleaved RGB-like input ([N][3]), e.g. a 224x224x3 image. */
+      for (; r + 16 <= rows; r += 16) {
+         uint8x16x3_t v = vld3q_u8(src + r * 3);
+         vst1q_u8(dst + 0 * rows + r, v.val[0]);
+         vst1q_u8(dst + 1 * rows + r, v.val[1]);
+         vst1q_u8(dst + 2 * rows + r, v.val[2]);
+      }
+   } else if (rows == 3) {
+      unsigned c = 0;
+      for (; c + 16 <= cols; c += 16) {
+         uint8x16x3_t v;
+         v.val[0] = vld1q_u8(src + 0 * cols + c);
+         v.val[1] = vld1q_u8(src + 1 * cols + c);
+         v.val[2] = vld1q_u8(src + 2 * cols + c);
+         vst3q_u8(dst + c * 3, v);
+      }
+      for (; c < cols; c++)
+         for (unsigned rr = 0; rr < 3; rr++)
+            dst[c * 3 + rr] = src[rr * cols + c];
+      return;
+   }
    for (; r + 8 <= rows; r += 8) {
       unsigned c = 0;
       for (; c + 8 <= cols; c += 8) {
@@ -1567,6 +1591,37 @@ etna_ml_execute_operation_tp_cpu(struct pipe_context *pctx,
    }
    memcpy(src, src_wc, in_size);
 
+   etna_ml_tp_cpu_run(operation, src, dst);
+
+   memcpy(dst_wc, dst, out_size);
+   free(dst);
+   free(src);
+
+   pipe_buffer_unmap(pctx, dst_xfer);
+   pipe_buffer_unmap(pctx, src_xfer);
+}
+
+unsigned
+etna_ml_tp_cpu_input_size(const struct etna_vip_instruction *operation)
+{
+   return operation->tp_cpu.input_width *
+          operation->tp_cpu.input_height *
+          operation->tp_cpu.input_channels;
+}
+
+unsigned
+etna_ml_tp_cpu_output_size(const struct etna_vip_instruction *operation)
+{
+   return operation->tp_cpu.output_width *
+          operation->tp_cpu.output_height *
+          operation->tp_cpu.output_channels;
+}
+
+/* The CPU version of a TP job (cores without TP units), on cached memory. */
+void
+etna_ml_tp_cpu_run(const struct etna_vip_instruction *operation,
+                   const uint8_t *src, uint8_t *dst)
+{
    unsigned W = operation->tp_cpu.input_width;
    unsigned H = operation->tp_cpu.input_height;
    unsigned C = operation->tp_cpu.input_channels;
@@ -1597,24 +1652,51 @@ etna_ml_execute_operation_tp_cpu(struct pipe_context *pctx,
          if (H % 2)
             pad_h++;
       }
+      uint8_t zp = operation->tp_cpu.input_zero_point;
       for (unsigned c = 0; c < C; c++) {
+         const uint8_t *src_plane = src + c * W * H;
          for (unsigned dw = 0; dw < S; dw++) {
-            for (unsigned dh = 0; dh < S; dh++) {
-               unsigned out_c = c * S * S + dw * S + dh;
-               uint8_t *dst_plane = dst + out_c * out_W * out_H;
-               const uint8_t *src_plane = src + c * W * H;
-               for (unsigned ow = 0; ow < out_W; ow++) {
-                  int iw = (int)(ow * S + dw) - pad_w;
-                  uint8_t *dst_row = dst_plane + ow * out_H;
-                  if (iw < 0 || iw >= (int)W) {
-                     memset(dst_row, operation->tp_cpu.input_zero_point, out_H);
+            for (unsigned ow = 0; ow < out_W; ow++) {
+               int iw = (int)(ow * S + dw) - pad_w;
+               bool row_valid = iw >= 0 && iw < (int)W;
+               /* Row base shifted by the top padding: element oh of phase dh
+                * is base[oh * S + dh], valid while 0 <= oh * S + dh - pad_h < H. */
+               const uint8_t *base = row_valid ? src_plane + (unsigned)iw * H - pad_h : NULL;
+               unsigned oh_lo = 0;
+
+#if defined(__aarch64__)
+               if (row_valid && S == 2) {
+                  /* Both phases at once: vld2 splits even and odd pixels. */
+                  uint8_t *dst0 = dst + ((c * 4 + dw * 2 + 0) * out_W + ow) * out_H;
+                  uint8_t *dst1 = dst + ((c * 4 + dw * 2 + 1) * out_W + ow) * out_H;
+                  unsigned lo = (pad_h + 1) / 2;   /* 2 * oh >= pad_h */
+                  unsigned oh;
+
+                  for (oh = 0; oh < lo && oh < out_H; oh++) {
+                     int ih0 = (int)(oh * 2) - pad_h;
+                     dst0[oh] = (ih0 >= 0 && ih0 < (int)H) ? base[oh * 2] : zp;
+                     dst1[oh] = (ih0 + 1 >= 0 && ih0 + 1 < (int)H) ? base[oh * 2 + 1] : zp;
+                  }
+                  /* 2 * oh + 1 - pad_h + 32 <= H for a whole vector */
+                  for (; oh + 16 <= out_H && (int)(oh * 2 + 32) <= (int)H + pad_h; oh += 16) {
+                     uint8x16x2_t v = vld2q_u8(base + oh * 2);
+                     vst1q_u8(dst0 + oh, v.val[0]);
+                     vst1q_u8(dst1 + oh, v.val[1]);
+                  }
+                  oh_lo = oh;
+               }
+#endif
+
+               for (unsigned dh = 0; dh < S; dh++) {
+                  unsigned out_c = c * S * S + dw * S + dh;
+                  uint8_t *dst_row = dst + (out_c * out_W + ow) * out_H;
+                  if (!row_valid) {
+                     memset(dst_row, zp, out_H);
                      continue;
                   }
-                  const uint8_t *src_row = src_plane + (unsigned)iw * H;
-                  for (unsigned oh = 0; oh < out_H; oh++) {
+                  for (unsigned oh = oh_lo; oh < out_H; oh++) {
                      int ih = (int)(oh * S + dh) - pad_h;
-                     dst_row[oh] = (ih >= 0 && ih < (int)H) ?
-                        src_row[(unsigned)ih] : operation->tp_cpu.input_zero_point;
+                     dst_row[oh] = (ih >= 0 && ih < (int)H) ? base[oh * S + dh] : zp;
                   }
                }
             }
@@ -1625,11 +1707,4 @@ etna_ml_execute_operation_tp_cpu(struct pipe_context *pctx,
    default:
       UNREACHABLE("Unsupported CPU TP fallback operation");
    }
-
-   memcpy(dst_wc, dst, out_size);
-   free(dst);
-   free(src);
-
-   pipe_buffer_unmap(pctx, dst_xfer);
-   pipe_buffer_unmap(pctx, src_xfer);
 }

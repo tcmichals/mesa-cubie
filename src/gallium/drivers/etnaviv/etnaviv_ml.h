@@ -64,6 +64,21 @@ struct etna_ml_subgraph {
 
    /* Indexed by tensor index */
    struct util_dynarray tensors; /* Contains struct etna_ml_tensor */
+
+   /* Tensors from this index on were added by the lowering (implicit
+    * transposes, reshuffles); they are never subgraph inputs or outputs. */
+   unsigned first_internal_tensor;
+
+   /* CPU-staged TP jobs that only depend on the subgraph inputs run while the
+    * inputs are copied in, on cached memory (see plan_input_staging()). */
+   struct {
+      bool planned;
+      unsigned inputs_count;
+      unsigned *input_idxs;
+      bool *write_input;   /* the raw input must still reach the NPU buffer */
+      uint8_t **input_bufs; /* sign-converted copy of a signed input */
+      uint8_t **job_bufs;   /* per instruction: result of a folded TP job */
+   } staging;
 };
 
 /* A byte range of a buffer object; size 0 means "to the end of the BO". */
@@ -93,6 +108,13 @@ struct etna_vip_instruction {
    struct etna_ml_bo_range write;
    bool nn_overlap;
 
+   /* CPU-staged TP job done while the inputs are copied in. Its result is
+    * written to the NPU buffer only when cpu_staged_write is set (a job that
+    * runs on the NPU, or the subgraph output, reads it). */
+   bool cpu_staged;
+   bool cpu_staged_write;
+   int cpu_staged_src; /* staged job it reads, or -1 - subgraph input */
+
    struct etna_bo *kernel;
 
    /* Saved parameters for CPU TP fallback when hardware TP_ENGINE == 0 */
@@ -107,6 +129,7 @@ struct etna_vip_instruction {
       unsigned weight_width;
       bool padding_same;
       uint8_t input_zero_point;
+      bool output_internal;
    } tp_cpu;
 };
 
