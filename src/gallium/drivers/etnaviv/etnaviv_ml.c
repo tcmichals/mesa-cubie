@@ -4,7 +4,11 @@
  */
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <unistd.h>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 #include "pipe/p_state.h"
 #include <sys/time.h>
 
@@ -205,19 +209,21 @@ reference_tensor_with_offset(struct etna_ml_subgraph *subgraph,
    struct etna_ml_tensor *src = etna_ml_get_tensor(subgraph, src_tensor);
    struct etna_ml_tensor *dst = etna_ml_get_tensor(subgraph, dst_tensor);
    struct pipe_resource *old_res = dst->resource;
+   struct pipe_resource *src_res = src->resource;
+   unsigned abs_offset = src->offset + offset;
    struct etna_ml_tensor **tensors = util_dynarray_begin(&subgraph->tensors);
    unsigned num_tensors = util_dynarray_num_elements(&subgraph->tensors, struct etna_ml_tensor *);
-   ML_DBG("src_tensor %d (%x) dst_tensor %d offset %d size %d\n", src_tensor, etna_bo_gpu_va(etna_buffer_resource(src->resource)->bo), dst_tensor, offset, size);
-   pipe_resource_reference(&dst->resource, src->resource);
-   dst->offset = offset;
+   ML_DBG("src_tensor %d (%x) dst_tensor %d offset %d size %d\n", src_tensor, etna_bo_gpu_va(etna_buffer_resource(src_res)->bo), dst_tensor, abs_offset, size);
+   pipe_resource_reference(&dst->resource, src_res);
+   dst->offset = abs_offset;
    dst->size = size;
 
    if (old_res) {
       for (int i = 0; i < num_tensors; i++) {
          if (etna_ml_get_resource(subgraph, i) == old_res) {
-            pipe_resource_reference(&tensors[i]->resource, src->resource);
+            pipe_resource_reference(&tensors[i]->resource, src_res);
             tensors[i]->size = size;
-            tensors[i]->offset = offset;
+            tensors[i]->offset = abs_offset;
          }
       }
    }
@@ -1219,6 +1225,19 @@ etna_ml_subgraph_invoke(struct pipe_context *pctx, struct pipe_ml_subgraph *psub
       pctx->flush(pctx, NULL, 0);
 }
 
+static inline void
+xor_sign_bit_u8(uint8_t *buf, unsigned size)
+{
+   unsigned k = 0;
+#if defined(__aarch64__)
+   uint8x16_t mask = vdupq_n_u8(0x80);
+   for (; k + 16 <= size; k += 16)
+      vst1q_u8(buf + k, veorq_u8(vld1q_u8(buf + k), mask));
+#endif
+   for (; k < size; k++)
+      buf[k] ^= 0x80;
+}
+
 void
 etna_ml_subgraph_read_outputs(struct pipe_context *context, struct pipe_ml_subgraph *psubgraph,
                               unsigned outputs_count, unsigned output_idxs[], void *outputs[],
@@ -1265,37 +1284,26 @@ etna_ml_subgraph_read_outputs(struct pipe_context *context, struct pipe_ml_subgr
           * job), or a reshape of NCHW data (dims are those of the reshape
           * input). The CPU consumer expects NHWC. */
          unsigned h = tensor->dims[1], w = tensor->dims[2], c = tensor->dims[3];
-         uint8_t bias = is_signed[i] ? 128 : 0;
          uint8_t *dst = outputs[i];
          /* The buffer is write-combined: read it once, sequentially, into
           * cached memory before the strided transpose. */
          uint8_t *src = malloc(h * w * c);
-         assert(src);
+         if (!src) {
+            fprintf(stderr, "etnaviv/ml: out of memory reading output tensor (%u bytes)\n",
+                    h * w * c);
+            continue;
+         }
          pipe_buffer_read(context, res, tensor->offset, h * w * c, src);
          etna_ml_transpose_2d_u8(src, dst, c, h * w);
-         if (bias)
-            for (unsigned k = 0; k < h * w * c; k++)
-               dst[k] -= bias;
+         if (is_signed[i])
+            xor_sign_bit_u8(dst, h * w * c);
          free(src);
          continue;
       }
 
-      if (is_signed[i]) {
-         struct pipe_transfer *src_transfer;
-         uint8_t *src_map;
-         src_map = (uint8_t *) pipe_buffer_map_range(context,
-                                                     res,
-                                                     tensor->offset, tensor->size,
-                                                     PIPE_MAP_READ,
-                                                     &src_transfer);
-         assert(src_map);
-         for (unsigned k = 0; k < etna_ml_get_size(subgraph, output_idxs[i]); k++) {
-            ((uint8_t *)(outputs[i]))[k] = src_map[k] - 128;
-         }
-         pipe_buffer_unmap(context, src_transfer);
-      } else {
-         pipe_buffer_read(context, res, tensor->offset, tensor->size, outputs[i]);
-      }
+      pipe_buffer_read(context, res, tensor->offset, tensor->size, outputs[i]);
+      if (is_signed[i])
+         xor_sign_bit_u8(outputs[i], tensor->size);
    }
 }
 

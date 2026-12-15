@@ -1,9 +1,9 @@
-#include <unistd.h>
-#include <stdlib.h>
 /*
  * Copyright (c) 2023-2024 Tomeu Vizoso <tomeu@tomeuvizoso.net>
  * SPDX-License-Identifier: MIT
  */
+
+#include <stdlib.h>
 
 #include "hw/state.xml.h"
 #include "util/u_inlines.h"
@@ -1544,30 +1544,28 @@ etna_ml_execute_operation_tp_cpu(struct pipe_context *pctx,
    uint8_t *dst_wc = pipe_buffer_map_range(pctx, operation->output,
                                            operation->output_offset, out_size,
                                            PIPE_MAP_WRITE, &dst_xfer);
-   assert(src_wc && dst_wc);
+   if (!src_wc || !dst_wc) {
+      fprintf(stderr, "etnaviv/ml: failed to map TP CPU fallback buffers\n");
+      if (dst_xfer)
+         pipe_buffer_unmap(pctx, dst_xfer);
+      if (src_xfer)
+         pipe_buffer_unmap(pctx, src_xfer);
+      return;
+   }
 
    /* Stage uncached ETNA_BO_WC buffers through cached RAM with linear bursts */
    uint8_t *src = malloc(in_size);
    uint8_t *dst = malloc(out_size);
-   assert(src && dst);
-   memcpy(src, src_wc, in_size);
-
-   if (getenv("ETNA_NPU_REREAD")) {
-      /* DEBUG: has the producer finished? Read again after 20 ms. */
-      uint8_t *again = malloc(in_size);
-      unsigned diff = 0, first = in_size;
-      usleep(20000);
-      memcpy(again, src_wc, in_size);
-      for (unsigned k = 0; k < in_size; k++)
-         if (again[k] != src[k]) {
-            diff++;
-            if (first == in_size)
-               first = k;
-         }
-      fprintf(stderr, "etna-npu-reread: tp_cpu type %d size %u changed %u bytes (first at %u)\n",
-              operation->tp_type, in_size, diff, first);
-      free(again);
+   if (!src || !dst) {
+      fprintf(stderr, "etnaviv/ml: out of memory in TP CPU fallback (%u + %u bytes)\n",
+              in_size, out_size);
+      free(src);
+      free(dst);
+      pipe_buffer_unmap(pctx, dst_xfer);
+      pipe_buffer_unmap(pctx, src_xfer);
+      return;
    }
+   memcpy(src, src_wc, in_size);
 
    unsigned W = operation->tp_cpu.input_width;
    unsigned H = operation->tp_cpu.input_height;

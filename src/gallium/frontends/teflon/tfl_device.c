@@ -101,9 +101,13 @@ requantize_per_channel(struct pipe_tensor *weights, struct pipe_tensor *bias,
 
    if (bias && bias->data && bias->type_size == 4 && bias->scales) {
       int32_t *b = (int32_t *)bias->data;
-      for (unsigned c = 0; c < channels; c++)
+      unsigned ref = 0;
+      for (unsigned c = 0; c < channels; c++) {
          b[c] = (int32_t)lround((double)b[c] * weights->scales[c] / s_max);
-      bias->scale = bias->scales[0] / weights->scales[0] * s_max;
+         if (weights->scales[c] > 0.0f && weights->scales[ref] <= 0.0f)
+            ref = c;
+      }
+      bias->scale = bias->scales[ref] / weights->scales[ref] * s_max;
       free(bias->scales);
       bias->scales = NULL;
       free(bias->zero_points);
@@ -370,15 +374,38 @@ fill_operation(struct teflon_delegate *delegate, TfLiteContext *tf_context, TfLi
       break;
    }
    case kTfLiteBuiltinStridedSlice: {
-      int *begin = tf_context->tensors[node->inputs->data[1]].data.data;
-      int *end = tf_context->tensors[node->inputs->data[2]].data.data;
-      int *strides = tf_context->tensors[node->inputs->data[3]].data.data;
+      TfLiteStridedSliceParams *params = (TfLiteStridedSliceParams *)node->builtin_data;
+      const TfLiteTensor *in_tf = &tf_context->tensors[node->inputs->data[0]];
+      const TfLiteTensor *begin_tf = &tf_context->tensors[node->inputs->data[1]];
+      const TfLiteTensor *end_tf = &tf_context->tensors[node->inputs->data[2]];
+      const TfLiteTensor *strides_tf = &tf_context->tensors[node->inputs->data[3]];
+
+      if (!params || !in_tf->dims || in_tf->dims->size != 4 ||
+          params->ellipsis_mask || params->new_axis_mask || params->shrink_axis_mask ||
+          !begin_tf->dims || begin_tf->dims->size != 1 || begin_tf->dims->data[0] != 4 ||
+          !end_tf->dims || end_tf->dims->size != 1 || end_tf->dims->data[0] != 4 ||
+          !strides_tf->dims || strides_tf->dims->size != 1 || strides_tf->dims->data[0] != 4 ||
+          !begin_tf->data.i32 || !end_tf->data.i32 || !strides_tf->data.i32)
+         return false;
 
       operation->type = PIPE_ML_OPERATION_TYPE_STRIDED_SLICE;
-      memcpy(operation->slice.begin, begin, sizeof(operation->slice.begin));
-      memcpy(operation->slice.end, end, sizeof(operation->slice.end));
-      memcpy(operation->slice.strides, strides, sizeof(operation->slice.strides));
+      for (int d = 0; d < 4; d++) {
+         int dim = in_tf->dims->data[d];
+         int s = strides_tf->data.i32[d];
+         int b = (params->begin_mask & (1 << d)) ? 0 : begin_tf->data.i32[d];
+         int e = (params->end_mask & (1 << d)) ? dim : end_tf->data.i32[d];
 
+         if (b < 0)
+            b += dim;
+         if (e < 0)
+            e += dim;
+         if (s <= 0 || b < 0 || e > dim || b >= e)
+            return false;
+
+         operation->slice.begin[d] = b;
+         operation->slice.end[d] = e;
+         operation->slice.strides[d] = s;
+      }
       break;
    }
    case kTfLiteBuiltinResizeNearestNeighbor: {
