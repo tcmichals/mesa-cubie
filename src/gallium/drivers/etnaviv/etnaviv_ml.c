@@ -306,9 +306,8 @@ add_bypass(const struct pipe_ml_operation *poperation, unsigned input_tensor,
 static bool
 is_3d(struct pipe_tensor *tensor)
 {
-   return tensor->dims[1] > 1 &&
-          tensor->dims[2] > 1 &&
-          tensor->dims[3] > 1;
+   return tensor->dims[3] > 1 &&
+          (tensor->dims[1] * tensor->dims[2]) > 1;
 }
 
 /** Tensor layout inference:
