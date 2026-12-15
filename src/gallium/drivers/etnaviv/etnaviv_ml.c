@@ -764,6 +764,36 @@ nn_spatial_dims_supported(const struct pipe_tensor *t)
    return t->dims[1] <= 8191 && t->dims[2] <= 8191;
 }
 
+static bool
+conv_weight_quant_supported(struct etna_screen *screen,
+                            struct etna_core_info *info,
+                            const struct pipe_tensor *weight_tensor,
+                            const struct pipe_tensor *bias_tensor,
+                            unsigned output_channels,
+                            bool depthwise)
+{
+   if (weight_tensor->scales == NULL && weight_tensor->zero_points == NULL &&
+       bias_tensor->scales == NULL && bias_tensor->zero_points == NULL)
+      return true;
+
+   /* HW_V83 (A733 0x9202) supports native per-channel float32 post-scale
+    * (per_channel_post_mul = 1) for symmetric per-channel quantized weights. */
+   if (screen->specs.nn_core_version >= 8 &&
+       etna_core_has_feature(info, ETNA_FEATURE_FP_INIMAGE_POST_SCALE) &&
+       weight_tensor->scales != NULL && weight_tensor->zero_points != NULL &&
+       output_channels > 0 &&
+       weight_tensor->dims[depthwise ? 3 : 0] == output_channels) {
+      int32_t zp0 = weight_tensor->zero_points[0];
+      for (unsigned oc = 1; oc < output_channels; oc++) {
+         if (weight_tensor->zero_points[oc] != zp0)
+            return false;
+      }
+      return true;
+   }
+
+   return false;
+}
+
 bool
 etna_ml_operation_supported(struct pipe_ml_device *pdevice,
                             const struct pipe_ml_operation *operation)
@@ -781,13 +811,16 @@ etna_ml_operation_supported(struct pipe_ml_device *pdevice,
          struct pipe_tensor *output_tensor = operation->output_tensors[0];
 
          if (!nn_spatial_dims_supported(input_tensor) ||
-             !nn_spatial_dims_supported(output_tensor))
+             !nn_spatial_dims_supported(output_tensor) ||
+             output_tensor->dims[1] * operation->conv.stride_x > 8191 ||
+             output_tensor->dims[2] * operation->conv.stride_y > 8191)
             break;
 
-         // Dilation and per-axis quantization not yet implemented
+         // Dilation not yet implemented; per-channel supported natively on HW_V83
          if (tensor_quantization_supported(input_tensor) &&
-             tensor_quantization_supported(weight_tensor) &&
-             tensor_quantization_supported(bias_tensor) &&
+             conv_weight_quant_supported(screen, info, weight_tensor, bias_tensor,
+                                         output_tensor->dims[3],
+                                         operation->conv.depthwise) &&
              tensor_quantization_supported(output_tensor) &&
              operation->conv.dilation_width_factor == 1 &&
              operation->conv.dilation_height_factor == 1) {
@@ -947,6 +980,7 @@ etna_ml_subgraph_create(struct pipe_ml_device *pdevice,
 
    list_for_each_entry_safe(struct etna_operation, operation, &operations, link) {
       free(operation->weight_tensor);
+      free(operation->weight_scales);
       free(operation->bias_tensor);
       free(operation);
    }

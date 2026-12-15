@@ -640,24 +640,38 @@ etna_ml_lower_convolution(struct etna_ml_subgraph *subgraph,
                                        operation->output_channels;
 
    if (poperation->conv.weight_tensor->scales) {
-      float scale;
-      uint8_t zero_point;
+      struct etna_core_info *info = etna_gpu_get_core_info(subgraph->screen->npu);
+      bool has_fp_post_scale = etna_core_has_feature(info, ETNA_FEATURE_FP_INIMAGE_POST_SCALE);
 
       assert(poperation->conv.weight_tensor->zero_points);
 
-      ML_DBG("\nWARNING: The weights in this model are quantized using a per-channel scheme.\n"
-             "The hardware doesn't support it natively, so it will be workarounded by requantizing\n"
-             "on the fly, with a loss of accuracy. It is recommended to quantize the model with the\n"
-             "per-tensor scheme. See https://ai.google.dev/edge/litert/models/quantization_spec.\n\n");
+      if (nn_core_version >= 8 && has_fp_post_scale) {
+         /* Native HW_V83 per-channel float32 post-scale (per_channel_post_mul = 1). */
+         unsigned oc = operation->output_channels;
+         operation->weight_scales = malloc(oc * sizeof(float));
+         memcpy(operation->weight_scales, poperation->conv.weight_tensor->scales,
+                oc * sizeof(float));
+         operation->weight_scale = operation->weight_scales[0];
+         operation->weight_zero_point = (operation->weight_signed ? 128 : 0) +
+                                        poperation->conv.weight_tensor->zero_points[0];
+      } else {
+         float scale;
+         uint8_t zero_point;
 
-      calc_quantization(subgraph, poperation, operation, &scale, &zero_point);
-      operation->weight_scale = scale;
-      operation->weight_zero_point = zero_point;
-      requantize_weights(subgraph, poperation, operation);
-      requantize_bias(subgraph, poperation, operation);
+         ML_DBG("\nWARNING: The weights in this model are quantized using a per-channel scheme.\n"
+                "The hardware doesn't support it natively, so it will be workarounded by requantizing\n"
+                "on the fly, with a loss of accuracy. It is recommended to quantize the model with the\n"
+                "per-tensor scheme. See https://ai.google.dev/edge/litert/models/quantization_spec.\n\n");
 
-      if (nn_core_version >= 8 && poperation->conv.depthwise)
-         operation->input_channels = 1;
+         calc_quantization(subgraph, poperation, operation, &scale, &zero_point);
+         operation->weight_scale = scale;
+         operation->weight_zero_point = zero_point;
+         requantize_weights(subgraph, poperation, operation);
+         requantize_bias(subgraph, poperation, operation);
+
+         if (nn_core_version >= 8 && poperation->conv.depthwise)
+            operation->input_channels = 1;
+      }
    }
 }
 
@@ -1160,21 +1174,23 @@ create_nn_config(struct etna_ml_subgraph *subgraph, const struct etna_operation 
          map->unused7_2 = nn_core_version == 8;
          map->unused7_3 = nn_core_version == 8;
       } else if (nn_core_version == 8 && operation->stride == 2 &&
-                 operation->pooling_first_pixel &&
-                 operation->padding_top == 1 && operation->padding_left == 1) {
+                 operation->pooling_first_pixel) {
          /* Stride 2 runs as a stride-1 job that keeps the first pixel of
-          * every 2x2 block, so the image has to start padding_top pixels
+          * every 2x2 block, so the image has to start padding_top/left pixels
           * before the input. With an even input size TFLite puts all of the
           * SAME padding at the bottom/right (padding_top 0, offset 0); with
           * an odd size (e.g. 75x75 and 19x19 in SSD MobileNet) a 3x3 kernel
-          * starts one pixel early. Only this case is tested (5x5 kernels
-          * would need offset -2). */
-         map->in_image_x_offset = 0x7;
-         map->in_image_y_offset = 0x7;
-         map->in_image_x_offset_bit_3 = 0x1;
-         map->in_image_y_offset_bit_3 = 0x1;
-         map->unused7_2 = 1;
-         map->unused7_3 = 1;
+          * starts one pixel early. Check X and Y independently for oddxenv. */
+         if (operation->padding_left == 1) {
+            map->in_image_x_offset = 0x7;
+            map->in_image_x_offset_bit_3 = 0x1;
+            map->unused7_2 = 1;
+         }
+         if (operation->padding_top == 1) {
+            map->in_image_y_offset = 0x7;
+            map->in_image_y_offset_bit_3 = 0x1;
+            map->unused7_3 = 1;
+         }
       }
    }
 
@@ -1348,7 +1364,7 @@ create_nn_config(struct etna_ml_subgraph *subgraph, const struct etna_operation 
       map->post_multiplier_7_to_14 = (scale_bits >> 15) & 0xff;
    }
 
-   map->per_channel_post_mul = 0x0;
+   map->per_channel_post_mul = operation->weight_scales ? 0x1 : 0x0;
 
    etna_bo_cpu_fini(bo);
 

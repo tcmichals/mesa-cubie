@@ -13,6 +13,7 @@
 #include <time.h>
 #include <unistd.h>
 #include "util/os_file.h"
+#include "util/u_atomic.h"
 #include "util/u_inlines.h"
 #include "util/u_math.h"
 #include "etnaviv_context.h"
@@ -687,11 +688,14 @@ coeff_bo_max_size(struct etna_ml_subgraph *subgraph, const struct etna_operation
    else if (operation->addition)
       input_channels = 2 * output_channels;
 
+   unsigned kpc = DIV_ROUND_UP(output_channels, cores_used);
+   unsigned kernel_bytes = align(input_channels * operation->weight_height * operation->weight_width, 9);
    unsigned header_size = 64;
-   unsigned body_size = align(DIV_ROUND_UP(output_channels, cores_used) * (input_channels * operation->weight_height * operation->weight_width + 4 + 4), 64) * 2;
+   unsigned core_stream = align((2 + kpc * (kernel_bytes + (operation->weight_scales ? 1 : 0))) * 2 + 16, 64);
+   unsigned bias_size = align(output_channels * (operation->weight_scales ? 8 : 4), 64);
    unsigned tail_size = 64;
 
-   return header_size + cores_used * body_size + tail_size;
+   return header_size + cores_used * core_stream + bias_size + tail_size;
 }
 
 static struct etna_bo *
@@ -717,7 +721,7 @@ create_bo(struct etna_ml_subgraph *subgraph, const struct etna_operation *operat
  */
 
 #define ETNA_ML_CACHE_MAGIC   0x45544E41u
-#define ETNA_ML_CACHE_VERSION 1u
+#define ETNA_ML_CACHE_VERSION 3u
 
 struct coeff_cache_file_header {
    uint32_t magic;
@@ -786,10 +790,12 @@ coeff_cache_compute_hash(struct etna_ml_subgraph *subgraph,
    coeff_hash_u32(hash, ETNA_ML_CACHE_VERSION);
 
    /* Core configuration that influences the tiling/encoding passes. */
+   struct etna_core_info *info = etna_gpu_get_core_info(subgraph->screen->npu);
    coeff_hash_u32(hash, core->nn_core_count);
    coeff_hash_u32(hash, core->nn_input_buffer_depth);
    coeff_hash_u32(hash, core->nn_accum_buffer_depth);
    coeff_hash_u32(hash, subgraph->screen->info->customer_id);
+   coeff_hash_u32(hash, etna_core_has_feature(info, ETNA_FEATURE_FP_INIMAGE_POST_SCALE));
 
    /* Operation shape and quantisation parameters. */
    coeff_hash_u32(hash, operation->addition);
@@ -816,6 +822,10 @@ coeff_cache_compute_hash(struct etna_ml_subgraph *subgraph,
    coeff_hash_u32(hash, operation->weight_height);
    coeff_hash_u32(hash, operation->weight_zero_point);
    coeff_hash_float(hash, operation->weight_scale);
+   coeff_hash_u32(hash, operation->weight_scales != NULL);
+   if (operation->weight_scales)
+      coeff_hash_bytes(hash, operation->weight_scales,
+                       operation->output_channels * sizeof(float));
    coeff_hash_u32(hash, operation->weight_signed);
    coeff_hash_u32(hash, operation->addition_offset);
    coeff_hash_u32(hash, operation->pad_before_x);
@@ -920,7 +930,10 @@ coeff_cache_store(const char *path, const void *data, unsigned coeff_size)
    char tmp_path[PATH_MAX];
    FILE *file;
 
-   snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.%ld", path, (long)getpid());
+   static uint32_t tmp_seq = 0;
+   uint32_t seq = p_atomic_inc_return(&tmp_seq);
+
+   snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.%ld.%u", path, (long)getpid(), seq);
 
    file = fopen(tmp_path, "wb");
    if (!file)
@@ -986,6 +999,10 @@ fill_weights(struct etna_ml_subgraph *subgraph, const struct etna_operation *ope
 
       encoder_reset(subgraph, operation, encoder);
       encode_uint16(encoder, kernels_per_core);
+      if (operation->weight_scales) {
+         for (unsigned k = 0; k < kernels_per_core; k++)
+            encode_byte(encoder, (uint8_t)(operation->weight_zero_point - encoder->avg_bias));
+      }
 
       for (unsigned superblock = 0; superblock < superblocks; superblock++) {
 
@@ -1030,8 +1047,12 @@ fill_biases(struct etna_ml_subgraph *subgraph, const struct etna_operation *oper
    for (unsigned oc = 0; oc < output_channels; oc++) {
       uint32_t corr = calculate_bias_correction(subgraph, operation, (uint8_t *)weights_map[oc]);
 
-      *map = biases[oc] + corr;
-      map++;
+      *map++ = biases[oc] + corr;
+      if (operation->weight_scales) {
+         float conv_scale = (operation->input_scale * operation->weight_scales[oc]) / operation->output_scale;
+
+         *map++ = fui(conv_scale);
+      }
    }
 
    return map;
@@ -1078,8 +1099,9 @@ etna_ml_create_coeffs_v8(struct etna_ml_subgraph *subgraph, const struct etna_op
 
    /* Size of the data that will go into the SRAM cache, header included */
    *cache_size = (uint8_t*)map - (uint8_t*)etna_bo_map(bo);
+   assert(*cache_size <= max_size);
 
-   if (use_cache) {
+   if (use_cache && *cache_size <= max_size) {
       coeff_cache_store(cache_path, etna_bo_map(bo), *cache_size);
       ML_DBG("coeff cache miss: %s (%u bytes)\n", cache_path, *cache_size);
    }
