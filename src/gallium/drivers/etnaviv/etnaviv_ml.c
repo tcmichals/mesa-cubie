@@ -758,6 +758,12 @@ tensor_quantization_supported(struct pipe_tensor *tensor)
    return tensor->scales == NULL && tensor->zero_points == NULL;
 }
 
+static bool
+nn_spatial_dims_supported(const struct pipe_tensor *t)
+{
+   return t->dims[1] <= 8191 && t->dims[2] <= 8191;
+}
+
 bool
 etna_ml_operation_supported(struct pipe_ml_device *pdevice,
                             const struct pipe_ml_operation *operation)
@@ -774,6 +780,10 @@ etna_ml_operation_supported(struct pipe_ml_device *pdevice,
          struct pipe_tensor *bias_tensor = operation->conv.bias_tensor;
          struct pipe_tensor *output_tensor = operation->output_tensors[0];
 
+         if (!nn_spatial_dims_supported(input_tensor) ||
+             !nn_spatial_dims_supported(output_tensor))
+            break;
+
          // Dilation and per-axis quantization not yet implemented
          if (tensor_quantization_supported(input_tensor) &&
              tensor_quantization_supported(weight_tensor) &&
@@ -789,6 +799,11 @@ etna_ml_operation_supported(struct pipe_ml_device *pdevice,
       case PIPE_ML_OPERATION_TYPE_ADD: {
          struct pipe_tensor *in0 = operation->input_tensors[0];
          struct pipe_tensor *in1 = operation->input_tensors[1];
+
+         if (!nn_spatial_dims_supported(in0) ||
+             !nn_spatial_dims_supported(in1) ||
+             !nn_spatial_dims_supported(operation->output_tensors[0]))
+            break;
 
          /* The v7 lowering uses the NN tensor-add fields, which HW_V83 cores
           * moved to the extended command. The v8 lowering is a plain
