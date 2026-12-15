@@ -489,6 +489,7 @@ lower_operations(struct etna_ml_subgraph *subgraph,
             struct etna_ml_tensor *in = etna_ml_get_tensor(subgraph, input_tensors[0]);
 
             if (in->act_layout == ETNA_ML_LAYOUT_NCHW &&
+                in->exp_layout != in->act_layout &&
                 is_3d(poperation->input_tensors[0]) &&
                 !etna_ml_find_consumer(poperations, count, poperation->output_tensors[0]->index)) {
                /* Output of the subgraph only: keep the NCHW bytes and let
@@ -503,6 +504,7 @@ lower_operations(struct etna_ml_subgraph *subgraph,
                out->exp_layout = ETNA_ML_LAYOUT_NHWC;
                out->act_layout = ETNA_ML_LAYOUT_NCHW;
             } else if (in->act_layout == ETNA_ML_LAYOUT_NCHW &&
+                       in->exp_layout != in->act_layout &&
                        is_3d(poperation->input_tensors[0])) {
                /* A reshape is defined on the channels-last element order, so
                 * channels-first data (the output of an NN job) has to be
