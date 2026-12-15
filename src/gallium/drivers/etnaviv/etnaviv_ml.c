@@ -794,6 +794,12 @@ etna_ml_operation_supported(struct pipe_ml_device *pdevice,
              etna_core_has_feature(info, ETNA_FEATURE_NN_TENSOR_ADD_EXT_CMD))
             break;
 
+         /* v8 lowers ADD/SUB as a 1x1 conv with 2*C input channels (2*C*C
+          * weights); decline huge channel counts (e.g. YOLOv8n 1x1x2x8400)
+          * that overflow the 13-bit NN size fields and hang the NPU. */
+         if (screen->specs.nn_core_version >= 8 && in0->dims[3] > 512)
+            break;
+
          supported = in0->data == NULL &&
                      in1->data == NULL &&
                      in0->index != in1->index &&
