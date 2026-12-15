@@ -625,7 +625,8 @@ lower_operations(struct etna_ml_subgraph *subgraph,
          }
 
          ML_DBG("type %d i %d tensor %d layout %d == %d\n", poperation->type, i, poperation->output_tensors[i]->index, tensor->exp_layout, tensor->act_layout);
-         if (!etna_ml_find_consumer(poperations, count, poperation->output_tensors[i]->index) &&
+         if (poperation->type != PIPE_ML_OPERATION_TYPE_RESHAPE &&
+             !etna_ml_find_consumer(poperations, count, poperation->output_tensors[i]->index) &&
              is_3d(poperation->output_tensors[i]) &&
              tensor->exp_layout != tensor->act_layout) {
             ML_DBG("Adding detranspose.\n");
@@ -1207,7 +1208,7 @@ etna_ml_subgraph_read_outputs(struct pipe_context *context, struct pipe_ml_subgr
 
       if (tensor->exp_layout == ETNA_ML_LAYOUT_NHWC &&
           tensor->act_layout == ETNA_ML_LAYOUT_NCHW &&
-          tensor->dims[1] > 1 && tensor->dims[2] > 1 && tensor->dims[3] > 1) {
+          (tensor->dims[1] * tensor->dims[2]) > 1 && tensor->dims[3] > 1) {
          /* Still in the NN engine's channels-first order: a subgraph output
           * that is also consumed inside the subgraph (it gets no detranspose
           * job), or a reshape of NCHW data (dims are those of the reshape
