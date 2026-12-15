@@ -721,7 +721,7 @@ create_bo(struct etna_ml_subgraph *subgraph, const struct etna_operation *operat
  */
 
 #define ETNA_ML_CACHE_MAGIC   0x45544E41u
-#define ETNA_ML_CACHE_VERSION 3u
+#define ETNA_ML_CACHE_VERSION 4u
 
 struct coeff_cache_file_header {
    uint32_t magic;
@@ -999,10 +999,6 @@ fill_weights(struct etna_ml_subgraph *subgraph, const struct etna_operation *ope
 
       encoder_reset(subgraph, operation, encoder);
       encode_uint16(encoder, kernels_per_core);
-      if (operation->weight_scales) {
-         for (unsigned k = 0; k < kernels_per_core; k++)
-            encode_byte(encoder, (uint8_t)(operation->weight_zero_point - encoder->avg_bias));
-      }
 
       for (unsigned superblock = 0; superblock < superblocks; superblock++) {
 
@@ -1019,6 +1015,11 @@ fill_weights(struct etna_ml_subgraph *subgraph, const struct etna_operation *ope
             first_channel = cores_used - core - 1 + cores_used * full_superblock * superblock;
          else
             first_channel = channel_per_superblock[superblock];
+
+         if (operation->weight_scales) {
+            for (unsigned k = 0; k < kernels_in_superblock; k++)
+               encode_byte(encoder, (uint8_t)(operation->weight_zero_point - encoder->avg_bias));
+         }
 
          encode_superblock(subgraph, operation, encoder, kernels_in_superblock, first_channel);
 
