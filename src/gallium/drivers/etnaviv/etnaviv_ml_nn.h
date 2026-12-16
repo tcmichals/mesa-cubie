@@ -46,6 +46,9 @@ void
 etna_ml_nn_plan_overlap(struct etna_ml_subgraph *subgraph);
 
 void
+etna_ml_emit_sp_lut_program(struct pipe_context *pctx);
+
+void
 etna_ml_emit_operation_nn(struct pipe_context *pctx,
                           struct etna_ml_subgraph *subgraph,
                           struct etna_vip_instruction *operation,

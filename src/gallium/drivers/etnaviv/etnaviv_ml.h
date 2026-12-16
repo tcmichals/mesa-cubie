@@ -26,9 +26,15 @@ etna_ml_device(struct pipe_ml_device *dev)
 enum etna_job_type {
     ETNA_JOB_TYPE_NN,
     ETNA_JOB_TYPE_TP,
+    ETNA_JOB_TYPE_SH,
     ETNA_JOB_TYPE_CONCAT, /* Fake operation, won't execute on HW. Hack will go away after the move to NIR. */
     ETNA_JOB_TYPE_SPLIT, /* Fake operation, won't execute on HW. Hack will go away after the move to NIR. */
     ETNA_JOB_TYPE_BYPASS, /* Fake operation, won't execute on HW. Hack will go away after the move to NIR. */
+};
+
+enum etna_ml_sh_type {
+   ETNA_ML_SH_LUT,
+   ETNA_ML_SH_COPY,
 };
 
 enum etna_ml_tp_type {
@@ -91,6 +97,7 @@ struct etna_ml_bo_range {
 struct etna_vip_instruction {
    enum etna_job_type type;
    enum etna_ml_tp_type tp_type;
+   enum etna_ml_sh_type sh_type;
 
    struct etna_bo *configs[MAX_CONFIG_BOS];
    struct etna_bo *coefficients;
@@ -107,6 +114,7 @@ struct etna_vip_instruction {
    unsigned num_reads;
    struct etna_ml_bo_range write;
    bool nn_overlap;
+   bool has_sp_lut;
 
    /* CPU-staged TP job done while the inputs are copied in. Its result is
     * written to the NPU buffer only when cpu_staged_write is set (a job that
@@ -116,6 +124,13 @@ struct etna_vip_instruction {
    int cpu_staged_src; /* staged job it reads, or -1 - subgraph input */
 
    struct etna_bo *kernel;
+
+   struct {
+      unsigned elem_count;
+      unsigned inst_count;
+      unsigned temp_regs;
+      bool vec4;
+   } sh;
 
    /* Saved parameters for CPU TP fallback when hardware TP_ENGINE == 0 */
    struct {
@@ -139,6 +154,7 @@ struct etna_operation {
 
    enum etna_job_type type;
    enum etna_ml_tp_type tp_type;
+   enum etna_ml_sh_type sh_type;
 
    bool addition;
    bool depthwise;
@@ -147,6 +163,10 @@ struct etna_operation {
    bool pooling_first_pixel;
    bool padding_same;
    bool relu;
+   bool has_sp_lut;
+   float sp_pre_scale;
+   uint8_t sp_pre_zero_point;
+   uint8_t lut[256];
 
    unsigned stride;
    unsigned padding_top;

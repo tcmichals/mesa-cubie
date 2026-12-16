@@ -693,7 +693,7 @@ coeff_bo_max_size(struct etna_ml_subgraph *subgraph, const struct etna_operation
    unsigned header_size = 64;
    unsigned core_stream = align((2 + kpc * (kernel_bytes + (operation->weight_scales ? 1 : 0))) * 2 + 16, 64);
    unsigned bias_size = align(output_channels * (operation->weight_scales ? 8 : 4), 64);
-   unsigned tail_size = 64;
+   unsigned tail_size = operation->has_sp_lut ? 4224 : 64;
 
    return header_size + cores_used * core_stream + bias_size + tail_size;
 }
@@ -721,7 +721,7 @@ create_bo(struct etna_ml_subgraph *subgraph, const struct etna_operation *operat
  */
 
 #define ETNA_ML_CACHE_MAGIC   0x45544E41u
-#define ETNA_ML_CACHE_VERSION 4u
+#define ETNA_ML_CACHE_VERSION 5u
 
 struct coeff_cache_file_header {
    uint32_t magic;
@@ -832,6 +832,12 @@ coeff_cache_compute_hash(struct etna_ml_subgraph *subgraph,
    coeff_hash_u32(hash, operation->pad_after_x);
    coeff_hash_u32(hash, operation->pad_before_y);
    coeff_hash_u32(hash, operation->pad_after_y);
+   coeff_hash_u32(hash, operation->has_sp_lut);
+   if (operation->has_sp_lut) {
+      coeff_hash_float(hash, operation->sp_pre_scale);
+      coeff_hash_u32(hash, operation->sp_pre_zero_point);
+      coeff_hash_bytes(hash, operation->lut, sizeof(operation->lut));
+   }
 
    /* Raw weight and bias payloads. */
    coeff_hash_u32(hash, operation->weight_tensor_size);
@@ -1031,6 +1037,31 @@ fill_weights(struct etna_ml_subgraph *subgraph, const struct etna_operation *ope
    }
 }
 
+static uint32_t
+encode_fp21(float v)
+{
+   uint32_t bits = fui(v);
+   uint32_t sign = (bits >> 31) & 1u;
+   int exp = (int)((bits >> 23) & 0xffu) - 127 + 15;
+   uint32_t mant = bits & 0x7fffffu;
+
+   if ((bits & 0x7fffffffu) == 0)
+      return sign << 20;
+
+   mant = (mant + 0x80u) >> 8;
+   if (mant >= 0x8000u) {
+      mant = 0;
+      exp++;
+   }
+
+   if (exp <= 0)
+      return sign << 20;
+   if (exp >= 31)
+      return (sign << 20) | (31u << 15) | 0x7fffu;
+
+   return (sign << 20) | ((uint32_t)exp << 15) | (mant & 0x7fffu);
+}
+
 static uint32_t *
 fill_biases(struct etna_ml_subgraph *subgraph, const struct etna_operation *operation, uint32_t *map)
 {
@@ -1038,6 +1069,7 @@ fill_biases(struct etna_ml_subgraph *subgraph, const struct etna_operation *oper
    uint32_t *biases = (uint32_t *)operation->bias_tensor;
    unsigned input_channels = operation->input_channels;
    unsigned output_channels = operation->output_channels;
+   float out_scale = operation->has_sp_lut ? operation->sp_pre_scale : operation->output_scale;
 
    if (operation->depthwise)
       input_channels = 1;
@@ -1050,10 +1082,24 @@ fill_biases(struct etna_ml_subgraph *subgraph, const struct etna_operation *oper
 
       *map++ = biases[oc] + corr;
       if (operation->weight_scales) {
-         float conv_scale = (operation->input_scale * operation->weight_scales[oc]) / operation->output_scale;
+         float conv_scale = (operation->input_scale * operation->weight_scales[oc]) / out_scale;
 
          *map++ = fui(conv_scale);
       }
+   }
+
+   if (operation->has_sp_lut) {
+      memset(map, 0, 768 * sizeof(uint32_t));
+      map += 768;
+
+      for (unsigned k = 0; k < 256; k++) {
+         float v = (float)((int)operation->lut[k] - (int)operation->output_zero_point);
+         *map++ = encode_fp21(v);
+      }
+
+      *map++ = 0x22000000u;
+      memset(map, 0, 15 * sizeof(uint32_t));
+      map += 15;
    }
 
    return map;

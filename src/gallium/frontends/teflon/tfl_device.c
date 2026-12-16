@@ -162,6 +162,102 @@ calc_same_padding(unsigned input_size, unsigned filter_size, unsigned stride,
 }
 
 static bool
+tensor_is_per_tensor_q8(const TfLiteTensor *t)
+{
+   if (t->type != kTfLiteInt8 && t->type != kTfLiteUInt8)
+      return false;
+   if (!t->dims || t->dims->size < 1 || t->dims->size > 4)
+      return false;
+   for (int i = 0; i < t->dims->size; i++) {
+      if (t->dims->data[i] <= 0)
+         return false;
+   }
+   if (t->quantization.type != kTfLiteAffineQuantization || !t->quantization.params)
+      return false;
+
+   const TfLiteAffineQuantization *quant = (const TfLiteAffineQuantization *)t->quantization.params;
+   return quant->scale && quant->scale->size == 1 && quant->scale->data[0] > 0.0f &&
+          quant->zero_point && quant->zero_point->size == 1;
+}
+
+static bool
+tensor_shapes_equal(const TfLiteTensor *a, const TfLiteTensor *b)
+{
+   if (!a->dims || !b->dims || a->dims->size != b->dims->size)
+      return false;
+   for (int i = 0; i < a->dims->size; i++) {
+      if (a->dims->data[i] != b->dims->data[i])
+         return false;
+   }
+   return true;
+}
+
+static inline uint8_t
+quantize_to_npu_u8(double real_v, const struct pipe_tensor *dst)
+{
+   long q = lround(real_v / (double)dst->scale) + dst->zero_point;
+   if (dst->is_signed) {
+      q = CLAMP(q, -128, 127);
+      return (uint8_t)(q + 128);
+   }
+   q = CLAMP(q, 0, 255);
+   return (uint8_t)q;
+}
+
+static void
+build_quantize_lut(uint8_t lut[256], const struct pipe_tensor *in, const struct pipe_tensor *out)
+{
+   int in_zp = in->zero_point + (in->is_signed ? 128 : 0);
+
+   for (int u_in = 0; u_in < 256; u_in++) {
+      double real_x = (double)(u_in - in_zp) * (double)in->scale;
+      lut[u_in] = quantize_to_npu_u8(real_x, out);
+   }
+}
+
+static void
+build_logistic_lut(uint8_t lut[256], const struct pipe_tensor *in, const struct pipe_tensor *out)
+{
+   int in_zp = in->zero_point + (in->is_signed ? 128 : 0);
+
+   for (int u_in = 0; u_in < 256; u_in++) {
+      double real_x = (double)(u_in - in_zp) * (double)in->scale;
+      double real_y = 1.0 / (1.0 + exp(-real_x));
+      lut[u_in] = quantize_to_npu_u8(real_y, out);
+   }
+}
+
+static void
+build_silu_lut(uint8_t lut[256], const struct pipe_tensor *x,
+               const struct pipe_tensor *y, const struct pipe_tensor *z)
+{
+   int x_zp = x->zero_point + (x->is_signed ? 128 : 0);
+   int y_min = y->is_signed ? -128 : 0;
+   int y_max = y->is_signed ? 127 : 255;
+
+   for (int u_in = 0; u_in < 256; u_in++) {
+      double real_x = (double)(u_in - x_zp) * (double)x->scale;
+      double sig = 1.0 / (1.0 + exp(-real_x));
+      long q_y = lround(sig / (double)y->scale) + y->zero_point;
+      q_y = CLAMP(q_y, y_min, y_max);
+      double real_y = (double)(q_y - y->zero_point) * (double)y->scale;
+      lut[u_in] = quantize_to_npu_u8(real_x * real_y, z);
+   }
+}
+
+static bool
+tensor_in_int_array(const TfLiteIntArray *arr, int tensor_idx)
+{
+   if (!arr)
+      return false;
+   for (int i = 0; i < arr->size; i++) {
+      if (arr->data[i] == tensor_idx)
+         return true;
+   }
+   return false;
+}
+
+static bool
 fill_operation(struct teflon_delegate *delegate, TfLiteContext *tf_context, TfLiteNode *node, TfLiteRegistration *node_registration, struct pipe_ml_operation *operation)
 {
    struct pipe_tensor *tensors = delegate->tensors;
@@ -370,6 +466,18 @@ fill_operation(struct teflon_delegate *delegate, TfLiteContext *tf_context, TfLi
    case kTfLiteBuiltinLogistic:
       operation->type = PIPE_ML_OPERATION_TYPE_LOGISTIC;
       break;
+   case kTfLiteBuiltinQuantize: {
+      if (node->inputs->size != 1 || node->outputs->size != 1)
+         return false;
+      const TfLiteTensor *in_tf = &tf_context->tensors[node->inputs->data[0]];
+      const TfLiteTensor *out_tf = &tf_context->tensors[node->outputs->data[0]];
+      if (!tensor_is_per_tensor_q8(in_tf) || !tensor_is_per_tensor_q8(out_tf) ||
+          !tensor_shapes_equal(in_tf, out_tf))
+         return false;
+      operation->type = PIPE_ML_OPERATION_TYPE_LUT;
+      build_quantize_lut(operation->lut.table, operation->input_tensors[0], operation->output_tensors[0]);
+      break;
+   }
    case kTfLiteBuiltinTranspose: {
       int32_t *perm = tf_context->tensors[node->inputs->data[1]].data.data;
 
@@ -586,7 +694,10 @@ dump_graph(struct pipe_tensor *tensors, unsigned tensor_count, struct pipe_ml_op
          teflon_debug("%-15s ", "ADD");
          break;
       case PIPE_ML_OPERATION_TYPE_CONVOLUTION:
-         teflon_debug("%-15s ", operations[i].conv.depthwise ? "DWCONV" : "CONV");
+         if (operations[i].conv.has_lut)
+            teflon_debug("%-15s ", operations[i].conv.depthwise ? "DWCONV+LUT" : "CONV+LUT");
+         else
+            teflon_debug("%-15s ", operations[i].conv.depthwise ? "DWCONV" : "CONV");
          break;
       case PIPE_ML_OPERATION_TYPE_CONCATENATION:
          teflon_debug("%-15s ", "CONCAT");
@@ -627,6 +738,9 @@ dump_graph(struct pipe_tensor *tensors, unsigned tensor_count, struct pipe_ml_op
       case PIPE_ML_OPERATION_TYPE_RESIZE:
          teflon_debug("%-15s ", "RESIZE");
          break;
+      case PIPE_ML_OPERATION_TYPE_LUT:
+         teflon_debug("%-15s ", "LUT");
+         break;
       }
 
       char *input_buf = ralloc_strdup(NULL, "");
@@ -660,15 +774,103 @@ free_operation(struct pipe_ml_operation *operation)
    free(operation->output_tensors);
 }
 
+static bool
+fill_supported_operation(struct teflon_delegate *delegate, TfLiteContext *tf_context,
+                         TfLiteNode *node, TfLiteRegistration *registration,
+                         struct pipe_ml_operation *operation)
+{
+   if (!fill_operation(delegate, tf_context, node, registration, operation)) {
+      free_operation(operation);
+      memset(operation, 0, sizeof(*operation));
+      return false;
+   }
+
+   if (delegate->ml_dev->ml_operation_supported(delegate->ml_dev, operation))
+      return true;
+
+   if (registration->builtin_code == kTfLiteBuiltinLogistic &&
+       node->inputs->size == 1 && node->outputs->size == 1) {
+      const TfLiteTensor *in_tf = &tf_context->tensors[node->inputs->data[0]];
+      const TfLiteTensor *out_tf = &tf_context->tensors[node->outputs->data[0]];
+      if (tensor_is_per_tensor_q8(in_tf) && tensor_is_per_tensor_q8(out_tf) &&
+          tensor_shapes_equal(in_tf, out_tf)) {
+         operation->type = PIPE_ML_OPERATION_TYPE_LUT;
+         build_logistic_lut(operation->lut.table, operation->input_tensors[0],
+                            operation->output_tensors[0]);
+         if (delegate->ml_dev->ml_operation_supported(delegate->ml_dev, operation))
+            return true;
+      }
+   }
+
+   free_operation(operation);
+   memset(operation, 0, sizeof(*operation));
+   return false;
+}
+
+static bool
+match_silu_mul_pair(TfLiteContext *tf_context, TfLiteNode *mul_node,
+                    TfLiteRegistration *mul_reg,
+                    TfLiteNode *log_node, TfLiteRegistration *log_reg,
+                    int *x_idx_out, int *y_idx_out)
+{
+   if (mul_reg->builtin_code != kTfLiteBuiltinMul ||
+       log_reg->builtin_code != kTfLiteBuiltinLogistic)
+      return false;
+   if (mul_node->inputs->size != 2 || mul_node->outputs->size != 1 ||
+       log_node->inputs->size != 1 || log_node->outputs->size != 1)
+      return false;
+
+   TfLiteMulParams *mp = (TfLiteMulParams *)mul_node->builtin_data;
+   if (!mp || mp->activation != kTfLiteActNone)
+      return false;
+
+   int y_idx = log_node->outputs->data[0];
+   int x_idx = log_node->inputs->data[0];
+   int z_idx = mul_node->outputs->data[0];
+   if (x_idx < 0 || y_idx < 0 || z_idx < 0 || x_idx == y_idx)
+      return false;
+
+   int a = mul_node->inputs->data[0];
+   int b = mul_node->inputs->data[1];
+   if (!((a == x_idx && b == y_idx) || (a == y_idx && b == x_idx)))
+      return false;
+
+   const TfLiteTensor *x_tf = &tf_context->tensors[x_idx];
+   const TfLiteTensor *y_tf = &tf_context->tensors[y_idx];
+   const TfLiteTensor *z_tf = &tf_context->tensors[z_idx];
+   if (x_tf->data.data != NULL ||
+       !tensor_is_per_tensor_q8(x_tf) ||
+       !tensor_is_per_tensor_q8(y_tf) ||
+       !tensor_is_per_tensor_q8(z_tf) ||
+       !tensor_shapes_equal(x_tf, y_tf) ||
+       !tensor_shapes_equal(x_tf, z_tf))
+      return false;
+
+   *x_idx_out = x_idx;
+   *y_idx_out = y_idx;
+   return true;
+}
+
 static void *
 partition_init(TfLiteContext *tf_context, const char *buffer, size_t length)
 {
    const TfLiteDelegateParams *params = (const TfLiteDelegateParams *)buffer;
    struct teflon_delegate *delegate = (struct teflon_delegate *)params->delegate;
-   struct pipe_ml_operation operations[params->nodes_to_replace->size];
+   int n_nodes = params->nodes_to_replace->size;
+   struct pipe_ml_operation *operations = calloc(n_nodes, sizeof(*operations));
+   int *part_prod = malloc(tf_context->tensors_size * sizeof(*part_prod));
+   unsigned *part_cons = calloc(tf_context->tensors_size, sizeof(*part_cons));
+   bool *skip_node = calloc(n_nodes, sizeof(*skip_node));
+   bool *removed = calloc(n_nodes, sizeof(*removed));
+   int *mul_x = malloc(n_nodes * sizeof(*mul_x));
+   int *mul_y = malloc(n_nodes * sizeof(*mul_y));
    long start = 0, end = 0;
 
-   memset(operations, 0, sizeof(operations));
+   assert(operations && part_prod && part_cons && skip_node && removed && mul_x && mul_y);
+   for (int t = 0; t < tf_context->tensors_size; t++)
+      part_prod[t] = -1;
+   for (int i = 0; i < n_nodes; i++)
+      mul_x[i] = mul_y[i] = -1;
 
    if (unlikely(debug_get_option_debug_teflon() & TEFLON_DEBUG_VERBOSE)) {
       struct timespec time;
@@ -676,24 +878,158 @@ partition_init(TfLiteContext *tf_context, const char *buffer, size_t length)
       start = (long)time.tv_sec * 1000 + (long)time.tv_nsec / 1000000;
    }
 
-   for (int i = 0; i < params->nodes_to_replace->size; i++) {
+   for (int i = 0; i < n_nodes; i++) {
+      const int node_index = params->nodes_to_replace->data[i];
+      TfLiteNode *node = NULL;
+      TfLiteRegistration *reg = NULL;
+      tf_context->GetNodeAndRegistration(tf_context, node_index, &node, &reg);
+      for (int j = 0; j < node->inputs->size; j++) {
+         int t = node->inputs->data[j];
+         if (t >= 0)
+            part_cons[t]++;
+      }
+      for (int j = 0; j < node->outputs->size; j++) {
+         int t = node->outputs->data[j];
+         if (t >= 0)
+            part_prod[t] = i;
+      }
+   }
+
+   for (int i = 0; i < n_nodes; i++) {
+      const int node_index = params->nodes_to_replace->data[i];
+      TfLiteNode *mul_node = NULL;
+      TfLiteRegistration *mul_reg = NULL;
+      tf_context->GetNodeAndRegistration(tf_context, node_index, &mul_node, &mul_reg);
+      if (mul_reg->builtin_code != kTfLiteBuiltinMul || mul_node->inputs->size != 2)
+         continue;
+
+      for (int k = 0; k < 2; k++) {
+         int y_cand = mul_node->inputs->data[k];
+         if (y_cand < 0)
+            continue;
+         int prod_i = part_prod[y_cand];
+         if (prod_i < 0)
+            continue;
+         TfLiteNode *log_node = NULL;
+         TfLiteRegistration *log_reg = NULL;
+         tf_context->GetNodeAndRegistration(tf_context, params->nodes_to_replace->data[prod_i],
+                                            &log_node, &log_reg);
+         int x_idx = -1, y_idx = -1;
+         if (match_silu_mul_pair(tf_context, mul_node, mul_reg, log_node, log_reg, &x_idx, &y_idx)) {
+            mul_x[i] = x_idx;
+            mul_y[i] = y_idx;
+            if (part_cons[y_idx] == 1 && !tensor_in_int_array(params->output_tensors, y_idx))
+               skip_node[prod_i] = true;
+            break;
+         }
+      }
+   }
+
+   unsigned op_count = 0;
+   for (int i = 0; i < n_nodes; i++) {
+      if (skip_node[i])
+         continue;
+
       const int node_index = params->nodes_to_replace->data[i];
       TfLiteNode *delegated_node = NULL;
       TfLiteRegistration *delegated_node_registration = NULL;
       tf_context->GetNodeAndRegistration(tf_context, node_index, &delegated_node,
                                          &delegated_node_registration);
 
-      bool ret = fill_operation(delegate, tf_context, delegated_node, delegated_node_registration, &operations[i]);
-      assert(ret);
+      if (mul_y[i] >= 0) {
+         struct pipe_ml_operation *op = &operations[op_count++];
+         op->type = PIPE_ML_OPERATION_TYPE_LUT;
+         op->input_count = 1;
+         op->input_tensors = calloc(1, sizeof(void *));
+         op->input_tensors[0] = &delegate->tensors[mul_x[i]];
+         op->output_count = 1;
+         op->output_tensors = calloc(1, sizeof(void *));
+         op->output_tensors[0] = &delegate->tensors[delegated_node->outputs->data[0]];
+         build_silu_lut(op->lut.table, &delegate->tensors[mul_x[i]],
+                        &delegate->tensors[mul_y[i]], op->output_tensors[0]);
+      } else {
+         bool ret = fill_supported_operation(delegate, tf_context, delegated_node,
+                                             delegated_node_registration, &operations[op_count++]);
+         assert(ret);
+      }
    }
 
+   /* Pass 2: fuse CONV_2D(..., X) + LUT(X -> Z) into CONV+LUT when supported. */
+   memset(part_cons, 0, tf_context->tensors_size * sizeof(*part_cons));
+   for (unsigned i = 0; i < op_count; i++) {
+      for (unsigned j = 0; j < operations[i].input_count; j++)
+         part_cons[operations[i].input_tensors[j]->index]++;
+   }
+
+   for (unsigned i = 0; i < op_count; i++) {
+      if (removed[i] || operations[i].type != PIPE_ML_OPERATION_TYPE_CONVOLUTION ||
+          operations[i].conv.relu || operations[i].conv.has_lut ||
+          operations[i].output_count != 1)
+         continue;
+
+      unsigned x_idx = operations[i].output_tensors[0]->index;
+      if (part_cons[x_idx] != 1 || tensor_in_int_array(params->output_tensors, x_idx))
+         continue;
+
+      int lut_i = -1;
+      for (unsigned j = i + 1; j < op_count; j++) {
+         if (!removed[j] && operations[j].type == PIPE_ML_OPERATION_TYPE_LUT &&
+             operations[j].input_count == 1 &&
+             operations[j].input_tensors[0]->index == x_idx &&
+             operations[j].output_count == 1) {
+            lut_i = j;
+            break;
+         }
+      }
+      if (lut_i < 0)
+         continue;
+
+      struct pipe_tensor *x = operations[i].output_tensors[0];
+      struct pipe_tensor *cand_out[1] = { operations[lut_i].output_tensors[0] };
+      struct pipe_ml_operation cand = operations[i];
+      cand.output_tensors = cand_out;
+      cand.conv.has_lut = true;
+      cand.conv.lut_pre_scale = x->scale;
+      cand.conv.lut_pre_zero_point = (uint8_t)(x->zero_point + (x->is_signed ? 128 : 0));
+      memcpy(cand.conv.lut_table, operations[lut_i].lut.table, sizeof(cand.conv.lut_table));
+
+      if (delegate->ml_dev->ml_operation_supported(delegate->ml_dev, &cand)) {
+         operations[i].conv.has_lut = true;
+         operations[i].conv.lut_pre_scale = cand.conv.lut_pre_scale;
+         operations[i].conv.lut_pre_zero_point = cand.conv.lut_pre_zero_point;
+         memcpy(operations[i].conv.lut_table, cand.conv.lut_table,
+                sizeof(operations[i].conv.lut_table));
+         operations[i].output_tensors[0] = operations[lut_i].output_tensors[0];
+         removed[lut_i] = true;
+      }
+   }
+
+   unsigned compacted = 0;
+   for (unsigned i = 0; i < op_count; i++) {
+      if (removed[i]) {
+         free_operation(&operations[i]);
+      } else {
+         if (compacted != i)
+            operations[compacted] = operations[i];
+         compacted++;
+      }
+   }
+   op_count = compacted;
+
+   free(part_prod);
+   free(part_cons);
+   free(skip_node);
+   free(removed);
+   free(mul_x);
+   free(mul_y);
+
    if (debug_get_option_debug_teflon() & TEFLON_DEBUG_VERBOSE)
-      dump_graph(delegate->tensors, tf_context->tensors_size, operations, params->nodes_to_replace->size);
+      dump_graph(delegate->tensors, tf_context->tensors_size, operations, op_count);
 
    struct pipe_ml_subgraph *subgraph;
    subgraph = delegate->ml_dev->ml_subgraph_create(delegate->ml_dev,
                                                    operations,
-                                                   params->nodes_to_replace->size);
+                                                   op_count);
 
    struct teflon_subgraph *tsubgraph = calloc(1, sizeof(*tsubgraph));
    tsubgraph->base = subgraph;
@@ -720,9 +1056,10 @@ partition_init(TfLiteContext *tf_context, const char *buffer, size_t length)
       teflon_debug("teflon: compiled graph, took %ld ms\n", (end - start));
    }
 
-   for (int i = 0; i < params->nodes_to_replace->size; i++) {
+   for (unsigned i = 0; i < op_count; i++) {
       free_operation(&operations[i]);
    }
+   free(operations);
 
    return tsubgraph;
 }
@@ -947,16 +1284,52 @@ check_op_support(TfLiteDelegate *tf_delegate, TfLiteContext *tf_context, TfLiteN
 {
    struct teflon_delegate *delegate = (struct teflon_delegate *)tf_delegate;
    struct pipe_ml_operation operation = {0};
-   bool supported = false;
-
-   if (!fill_operation(delegate, tf_context, node, registration, &operation))
-      return false;
-
-   supported = delegate->ml_dev->ml_operation_supported(delegate->ml_dev, &operation);
+   bool supported = fill_supported_operation(delegate, tf_context, node, registration, &operation);
 
    free_operation(&operation);
-
    return supported;
+}
+
+static bool
+check_silu_mul_support(struct teflon_delegate *delegate, TfLiteContext *tf_context,
+                       TfLiteIntArray *plan, int i, TfLiteNode *mul_node,
+                       TfLiteRegistration *mul_reg, const int *producer_node,
+                       const unsigned *consumer_count, const bool *node_supported)
+{
+   if (mul_reg->builtin_code != kTfLiteBuiltinMul || mul_node->inputs->size != 2 ||
+       mul_node->outputs->size != 1)
+      return false;
+
+   for (int k = 0; k < 2; k++) {
+      int y_cand = mul_node->inputs->data[k];
+      if (y_cand < 0 || consumer_count[y_cand] != 1)
+         continue;
+      int prod = producer_node[y_cand];
+      if (prod < 0 || prod >= i || !node_supported[prod])
+         continue;
+
+      TfLiteNode *log_node = NULL;
+      TfLiteRegistration *log_reg = NULL;
+      tf_context->GetNodeAndRegistration(tf_context, plan->data[prod], &log_node, &log_reg);
+
+      int x_idx = -1, y_idx = -1;
+      if (!match_silu_mul_pair(tf_context, mul_node, mul_reg, log_node, log_reg, &x_idx, &y_idx))
+         continue;
+
+      struct pipe_tensor *in_ptr[1] = { &delegate->tensors[x_idx] };
+      struct pipe_tensor *out_ptr[1] = { &delegate->tensors[mul_node->outputs->data[0]] };
+      struct pipe_ml_operation probe = {
+         .type = PIPE_ML_OPERATION_TYPE_LUT,
+         .input_count = 1,
+         .input_tensors = in_ptr,
+         .output_count = 1,
+         .output_tensors = out_ptr,
+      };
+      if (delegate->ml_dev->ml_operation_supported(delegate->ml_dev, &probe))
+         return true;
+   }
+
+   return false;
 }
 
 static TfLiteStatus
@@ -973,6 +1346,29 @@ PrepareDelegate(TfLiteContext *tf_context, TfLiteDelegate *tf_delegate)
       fill_tensor(delegate, tf_context, &delegate->tensors[i], i);
    delegate->tensor_count = tf_context->tensors_size;
 
+   int *producer_node = malloc(tf_context->tensors_size * sizeof(*producer_node));
+   unsigned *consumer_count = calloc(tf_context->tensors_size, sizeof(*consumer_count));
+   bool *node_supported = calloc(plan->size, sizeof(*node_supported));
+   assert(producer_node && consumer_count && node_supported);
+   for (int t = 0; t < tf_context->tensors_size; t++)
+      producer_node[t] = -1;
+   for (int p = 0; p < plan->size; p++) {
+      TfLiteNode *pnode = NULL;
+      TfLiteRegistration *preg = NULL;
+      TF_LITE_ENSURE_STATUS(tf_context->GetNodeAndRegistration(
+         tf_context, plan->data[p], &pnode, &preg));
+      for (int j = 0; j < pnode->inputs->size; j++) {
+         int t = pnode->inputs->data[j];
+         if (t >= 0)
+            consumer_count[t]++;
+      }
+      for (int j = 0; j < pnode->outputs->size; j++) {
+         int t = pnode->outputs->data[j];
+         if (t >= 0)
+            producer_node[t] = p;
+      }
+   }
+
    teflon_debug("%3s %-15s %3s %-11s %s\n", "idx", "type", "ver", "support", "inputs");
    teflon_debug("================================================================================================\n");
 
@@ -988,6 +1384,11 @@ PrepareDelegate(TfLiteContext *tf_context, TfLiteDelegate *tf_delegate)
          tf_context, node_index, &node, &registration));
 
       supported = check_op_support(tf_delegate, tf_context, node, registration);
+      if (!supported)
+         supported = check_silu_mul_support(delegate, tf_context, plan, i, node,
+                                            registration, producer_node,
+                                            consumer_count, node_supported);
+      node_supported[i] = supported;
 
       teflon_debug("%3d %-15s v%-2d %-11s in:", node_index,
                    tflite_builtin_op_name(registration->builtin_code),
@@ -1050,6 +1451,9 @@ PrepareDelegate(TfLiteContext *tf_context, TfLiteDelegate *tf_delegate)
       tf_delegate);
 
    free(supported_nodes);
+   free(producer_node);
+   free(consumer_count);
+   free(node_supported);
 
    return status;
 }

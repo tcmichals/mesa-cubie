@@ -1065,6 +1065,7 @@ enum pipe_ml_operation_type {
    PIPE_ML_OPERATION_TYPE_TRANSPOSE,
    PIPE_ML_OPERATION_TYPE_STRIDED_SLICE,
    PIPE_ML_OPERATION_TYPE_RESIZE,
+   PIPE_ML_OPERATION_TYPE_LUT,
 };
 
 enum pipe_ml_pooling_type {
@@ -1143,6 +1144,14 @@ struct pipe_ml_operation
 
          unsigned dilation_width_factor;
          unsigned dilation_height_factor;
+
+         /**
+          * Fused 8-bit post-convolution LUT activation (e.g. SiLU via NN SP).
+          */
+         bool has_lut;
+         float lut_pre_scale;
+         uint8_t lut_pre_zero_point;
+         uint8_t lut_table[256];
       } conv;
       struct {
 
@@ -1265,6 +1274,10 @@ struct pipe_ml_operation
          int end[4];
          int strides[4];
       } slice;
+
+      struct {
+         uint8_t table[256];
+      } lut;
    };
 };
 

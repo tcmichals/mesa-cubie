@@ -38,6 +38,8 @@ files_etnaviv = files(
   'etnaviv_ml_nn_v8.c',
   'etnaviv_ml_nn.c',
   'etnaviv_ml_nn.h',
+  'etnaviv_ml_sh.c',
+  'etnaviv_ml_sh.h',
   'etnaviv_ml_tp.c',
   'etnaviv_ml_tp.h',
   'etnaviv_nir_lower_128bit.c',

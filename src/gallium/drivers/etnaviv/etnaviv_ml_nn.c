@@ -589,6 +589,13 @@ etna_ml_lower_convolution(struct etna_ml_subgraph *subgraph,
    operation->output_zero_point = etna_tensor_zero_point(poperation->output_tensors[0]);
    operation->output_scale = poperation->output_tensors[0]->scale;
 
+   operation->has_sp_lut = poperation->conv.has_lut;
+   if (operation->has_sp_lut) {
+      operation->sp_pre_scale = poperation->conv.lut_pre_scale;
+      operation->sp_pre_zero_point = poperation->conv.lut_pre_zero_point;
+      memcpy(operation->lut, poperation->conv.lut_table, sizeof(operation->lut));
+   }
+
    unsigned weight_size = poperation->conv.weight_tensor->dims[0] *
                           poperation->conv.weight_tensor->dims[1] *
                           poperation->conv.weight_tensor->dims[2] *
@@ -1123,6 +1130,14 @@ create_nn_config(struct etna_ml_subgraph *subgraph, const struct etna_operation 
       map->further6 = 0x00000004;
       memset(map->ext_pad, 0, sizeof(map->ext_pad));
       map->ext_pad[1] = 0x07ffffff;
+
+      if (operation->has_sp_lut) {
+         map->prelu = 0x1;
+         map->unused12 = 0x2c000402u | ((uint32_t)operation->sp_pre_zero_point << 2);
+         map->further2 = 0x80025000u;
+         map->further4 = fui((float)(255 - (int)operation->sp_pre_zero_point));
+         map->further5 = fui((float)(-(int)operation->sp_pre_zero_point));
+      }
    }
 
    struct pipe_resource *input = etna_ml_get_resource(subgraph, operation->input_tensors[0]);
@@ -1329,7 +1344,8 @@ create_nn_config(struct etna_ml_subgraph *subgraph, const struct etna_operation 
       map->image_caching_mode = SRAM_CACHE_MODE_NO_CACHE;
    }
 
-   float conv_scale = (operation->input_scale * operation->weight_scale) / operation->output_scale;
+   float out_scale = operation->has_sp_lut ? operation->sp_pre_scale : operation->output_scale;
+   float conv_scale = (operation->input_scale * operation->weight_scale) / out_scale;
    uint32_t scale_bits = fui(conv_scale);
    unsigned shift;
    if (has_fp_post_scale) {
@@ -1391,6 +1407,7 @@ etna_ml_compile_operation_nn(struct etna_ml_subgraph *subgraph, const struct etn
    unsigned coef_cache_size;
 
    instruction->type = ETNA_JOB_TYPE_NN;
+   instruction->has_sp_lut = operation->has_sp_lut;
 
    if (nn_core_version == 7)
       instruction->coefficients = etna_ml_create_coeffs_v7(subgraph, operation, &coef_cache_size);
@@ -1535,6 +1552,13 @@ etna_ml_nn_plan_overlap(struct etna_ml_subgraph *subgraph)
          continue;
       }
 
+      if (ops[i - 1].has_sp_lut || ops[i].has_sp_lut) {
+         ops[i - 1].nn_overlap = false;
+         started_after_prev[i] = true;
+         finished = i - 1;
+         continue;
+      }
+
       bool dep_prev = nn_job_depends(&ops[i - 1], &ops[i]);
       bool dep_older = false;
       for (int k = finished + 1; k < (int)i - 1 && !dep_older; k++)
@@ -1567,6 +1591,27 @@ etna_ml_nn_plan_overlap(struct etna_ml_subgraph *subgraph)
    }
 
    free(started_after_prev);
+}
+
+void
+etna_ml_emit_sp_lut_program(struct pipe_context *pctx)
+{
+   struct etna_cmd_stream *stream = etna_context(pctx)->stream;
+   static const uint32_t sp_prog[7][2] = {
+      { 0x00020002u, 0x00000000u },
+      { 0x00000f07u, 0x00000000u },
+      { 0x00000400u, 0x00000000u },
+      { 0x08000000u, 0x0000493bu },
+      { 0x00000000u, 0x00004a4bu },
+      { 0x220325a2u, 0x00010005u },
+      { 0x15951242u, 0x00001010u },
+   };
+
+   etna_set_state(stream, 0x0396c, 0x0);
+   for (unsigned i = 0; i < ARRAY_SIZE(sp_prog); i++) {
+      etna_set_state(stream, 0x03970, sp_prog[i][0]);
+      etna_set_state(stream, 0x03974, sp_prog[i][1]);
+   }
 }
 
 void
