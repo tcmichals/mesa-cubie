@@ -16,6 +16,9 @@ etna_ml_calculate_tiling_v7(struct etna_screen *screen, const struct etna_operat
 struct etna_bo *
 etna_ml_create_coeffs_v7(struct etna_ml_subgraph *subgraph, const struct etna_operation *operation, unsigned *cache_size);
 
+/* 768 zero words, 256 FP21 table entries and 16 words of trailer, after the biases */
+#define ETNA_ML_V8_SP_LUT_SIZE ((768 + 256 + 16) * 4)
+
 unsigned
 etna_ml_calculate_tiling_v8(struct etna_screen *screen, const struct etna_operation *operation, unsigned *tile_width_out, unsigned *tile_height_out);
 

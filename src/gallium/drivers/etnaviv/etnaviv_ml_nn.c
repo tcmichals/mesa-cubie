@@ -3,6 +3,9 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include <stdlib.h>
+#include <string.h>
+
 #include "pipe/p_state.h"
 #include "util/macros.h"
 #include "util/u_inlines.h"
@@ -26,6 +29,12 @@ enum pooling_type {
     ETNA_NN_POOLING_AVG,
     ETNA_NN_POOLING_FIRST_PIXEL
 };
+
+/* Word 31 (further6) of the HW_V83 descriptor, see etna_ml_nn_plan_overlap() */
+#define NN_FURTHER6_V83          0x00000004
+#define NN_FURTHER6_WAIT_OLDER   BITFIELD_BIT(11)
+#define NN_FURTHER6_WAIT_PREV    BITFIELD_BIT(12)
+#define NN_FURTHER6_SRAM         (BITFIELD_BIT(13) | BITFIELD_BIT(14))
 
 #define FIELD(field, bits) uint32_t field : bits;
 
@@ -1036,6 +1045,103 @@ etna_ml_calculate_tiling(struct etna_screen *screen, const struct etna_operation
       return etna_ml_calculate_tiling_v8(screen, operation, tile_width_out, tile_height_out);
 }
 
+/*
+ * VIP SRAM caching on HW_V83.
+ *
+ * Layout and sizes follow the vendor network binaries (yolov5s, 69 NN jobs):
+ * the first 96 KiB are never used for caches, the image cache comes first and
+ * the kernel cache right after it. The kernel cache holds the header, the
+ * coefficient streams and the biases, but not the SP lookup table behind
+ * them; the vendor adds 0xc0 bytes and uses at least 0xa00.
+ *
+ * The image cache size is an upper bound of the vendor's: a full row of tiles
+ * when the image is wider than one tile.
+ *
+ * ETNA_ML_V8_CACHE=both|kern|none limits what is cached, for debugging.
+ */
+#define V83_SRAM_CACHE_START  0x18000
+#define V83_SRAM_CACHE_ALIGN  0x200
+#define V83_KERNEL_CACHE_PAD  0xc0
+#define V83_KERNEL_CACHE_MIN  0xa00
+
+enum v8_cache_mode {
+   V8_CACHE_NONE,
+   V8_CACHE_KERNEL,
+   V8_CACHE_BOTH,
+};
+
+static enum v8_cache_mode
+get_v8_cache_mode(void)
+{
+   const char *env = getenv("ETNA_ML_V8_CACHE");
+
+   if (env && !strcmp(env, "none"))
+      return V8_CACHE_NONE;
+   if (env && !strcmp(env, "kern"))
+      return V8_CACHE_KERNEL;
+
+   return V8_CACHE_BOTH;
+}
+
+static void
+plan_sram_cache_v8(struct etna_nn_params *map, const struct etna_operation *operation,
+                   bool is_v83, unsigned sram_size, unsigned coef_size)
+{
+   enum v8_cache_mode mode = is_v83 ? get_v8_cache_mode() : V8_CACHE_NONE;
+   unsigned tile_x = map->out_image_tile_x_size;
+   unsigned tile_y = map->out_image_tile_y_size;
+   unsigned image_width = tile_x < map->out_image_x_size ? map->in_image_x_size : tile_x;
+   unsigned image_size, kernel_size;
+
+   map->image_caching_mode = SRAM_CACHE_MODE_NO_CACHE;
+   map->kernel_caching_mode = SRAM_CACHE_MODE_NO_CACHE;
+   map->kernel_pattern_msb = 0x0;
+   map->kernel_pattern_low = 0x0;
+   map->kernel_pattern_high = 0x0;
+   map->image_cache_start_address = 0x0;
+   map->image_cache_end_address = 0x0;
+   map->kernel_cache_start_address = 0x0;
+   map->kernel_cache_end_address = 0x0;
+
+   if (mode == V8_CACHE_NONE)
+      return;
+
+   image_size = align((image_width + map->kernel_xy_size - 1) *
+                      (tile_y + map->kernel_y_size - 1), 16);
+   image_size = align(image_size * map->kernel_z_size, V83_SRAM_CACHE_ALIGN);
+
+   if (operation->has_sp_lut)
+      coef_size -= ETNA_ML_V8_SP_LUT_SIZE;
+   kernel_size = align(coef_size + V83_KERNEL_CACHE_PAD, V83_SRAM_CACHE_ALIGN);
+   kernel_size = MAX2(kernel_size, V83_KERNEL_CACHE_MIN);
+
+   if (mode == V8_CACHE_KERNEL ||
+       V83_SRAM_CACHE_START + image_size + kernel_size > sram_size)
+      image_size = 0;
+
+   if (V83_SRAM_CACHE_START + image_size + kernel_size > sram_size)
+      return;
+
+   if (image_size) {
+      map->image_caching_mode = SRAM_CACHE_MODE_FULL_CACHE;
+      map->image_cache_start_address = V83_SRAM_CACHE_START;
+      map->image_cache_end_address = V83_SRAM_CACHE_START + image_size;
+   }
+
+   map->kernel_caching_mode = SRAM_CACHE_MODE_FULL_CACHE;
+   map->kernel_cache_start_address = V83_SRAM_CACHE_START + image_size;
+   map->kernel_cache_end_address = map->kernel_cache_start_address + kernel_size;
+
+   /* The vendor sets both bits on every conv with a cache, including the ones
+    * that overlap an independent job using the same SRAM range. Their meaning
+    * is not confirmed: on the A733 the results were the same without them. */
+   map->further6 |= NN_FURTHER6_SRAM;
+
+   ML_DBG("v8 cache: image 0x%x-0x%x kernel 0x%x-0x%x\n",
+          map->image_cache_start_address, map->image_cache_end_address,
+          map->kernel_cache_start_address, map->kernel_cache_end_address);
+}
+
 static struct etna_bo *
 create_nn_config(struct etna_ml_subgraph *subgraph, const struct etna_operation *operation, struct etna_bo *coefficients, unsigned coef_cache_size)
 {
@@ -1338,11 +1444,8 @@ create_nn_config(struct etna_ml_subgraph *subgraph, const struct etna_operation 
       }
    }
 
-   /* Caching is not supported yet on V8 */
-   if (nn_core_version == 8) {
-      map->kernel_caching_mode = SRAM_CACHE_MODE_NO_CACHE;
-      map->image_caching_mode = SRAM_CACHE_MODE_NO_CACHE;
-   }
+   if (nn_core_version == 8)
+      plan_sram_cache_v8(map, operation, has_fp_post_scale, oc_sram_size, coef_cache_size);
 
    float out_scale = operation->has_sp_lut ? operation->sp_pre_scale : operation->output_scale;
    float conv_scale = (operation->input_scale * operation->weight_scale) / out_scale;
@@ -1472,13 +1575,13 @@ nn_job_depends(const struct etna_vip_instruction *a, const struct etna_vip_instr
 }
 
 static void
-set_further6(struct etna_vip_instruction *instruction, uint32_t value)
+or_further6(struct etna_vip_instruction *instruction, uint32_t bits)
 {
    struct etna_bo *bo = instruction->configs[0];
 
    etna_bo_cpu_prep(bo, DRM_ETNA_PREP_WRITE);
    struct etna_nn_params *map = etna_bo_map(bo);
-   map->further6 = value;
+   map->further6 |= bits;
    etna_bo_cpu_fini(bo);
 }
 
@@ -1515,10 +1618,6 @@ set_further6(struct etna_vip_instruction *instruction, uint32_t value)
  * ETNA_MESA_DEBUG=npu_serial (and npu_no_batching) run every job with
  * address + 0; npu_parallel keeps address + 1 on every job with 0x4.
  */
-#define NN_FURTHER6_V83          0x00000004
-#define NN_FURTHER6_WAIT_OLDER   BITFIELD_BIT(11)
-#define NN_FURTHER6_WAIT_PREV    BITFIELD_BIT(12)
-
 void
 etna_ml_nn_plan_overlap(struct etna_ml_subgraph *subgraph)
 {
@@ -1584,7 +1683,7 @@ etna_ml_nn_plan_overlap(struct etna_ml_subgraph *subgraph)
       }
 
       if (further6 != NN_FURTHER6_V83)
-         set_further6(&ops[i], further6);
+         or_further6(&ops[i], further6);
 
       ML_DBG("nn overlap: job %u depends on prev %d older %d, further6 0x%04x, job %u overlap %d\n",
              i, dep_prev, dep_older, further6, i - 1, ops[i - 1].nn_overlap);
