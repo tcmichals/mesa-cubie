@@ -333,94 +333,177 @@ is_3d(struct pipe_tensor *tensor)
   * - Explicit transposes and detransposes are ignored.
   */
 
+/* Does the SH copy job exist, so that a tensor can be in two places? */
 static bool
-tensor_used_in_etna_alias_op(const struct list_head *etna_operations, unsigned tensor_idx)
-{
-   list_for_each_entry(struct etna_operation, op, etna_operations, link) {
-      if (op->type == ETNA_JOB_TYPE_NN && op->input_count > 1) {
-         if (op->input_tensors[0] == tensor_idx || op->input_tensors[1] == tensor_idx)
-            return true;
-      } else if (op->type == ETNA_JOB_TYPE_CONCAT) {
-         for (unsigned j = 0; j < op->input_count; j++) {
-            if (op->input_tensors[j] == tensor_idx)
-               return true;
-         }
-      } else if (op->type == ETNA_JOB_TYPE_SPLIT) {
-         if (op->input_tensors[0] == tensor_idx)
-            return true;
-         for (unsigned j = 0; j < op->output_count; j++) {
-            if (op->output_tensors[j] == tensor_idx)
-               return true;
-         }
-      } else if (op->type == ETNA_JOB_TYPE_BYPASS) {
-         if (op->input_tensors[0] == tensor_idx || op->output_tensors[0] == tensor_idx)
-            return true;
-      }
-   }
-
-   return false;
-}
-
-static bool
-tensor_has_alias_conflict(const struct list_head *etna_operations,
-                          const struct pipe_ml_operation *poperations,
-                          unsigned count, unsigned tensor_idx)
-{
-   if (tensor_used_in_etna_alias_op(etna_operations, tensor_idx))
-      return true;
-
-   for (unsigned i = 0; i < count; i++) {
-      const struct pipe_ml_operation *p = &poperations[i];
-
-      if (p->type == PIPE_ML_OPERATION_TYPE_ADD ||
-          p->type == PIPE_ML_OPERATION_TYPE_SUBTRACT) {
-         if (p->input_tensors[0]->index == tensor_idx ||
-             p->input_tensors[1]->index == tensor_idx)
-            return true;
-      }
-   }
-
-   return false;
-}
-
-static unsigned
-insert_sh_copy(struct etna_ml_subgraph *subgraph,
-               struct list_head *etna_operations,
-               unsigned src_idx, unsigned elem_size)
-{
-   struct etna_operation *copy_op = calloc(1, sizeof(*copy_op));
-   unsigned dst_idx = etna_ml_allocate_tensor(subgraph);
-
-   assert(copy_op);
-   etna_ml_copy_layout(subgraph, dst_idx, src_idx);
-   etna_ml_lower_sh_copy(subgraph, elem_size, copy_op);
-   copy_op->input_tensors[0] = src_idx;
-   copy_op->output_tensors[0] = dst_idx;
-   list_addtail(&copy_op->link, etna_operations);
-   return dst_idx;
-}
-
-static void
-isolate_add_inputs(struct etna_ml_subgraph *subgraph,
-                   const struct pipe_ml_operation *poperation,
-                   struct list_head *etna_operations,
-                   unsigned input_tensors[MAX_TENSORS])
+can_copy_tensors(struct etna_ml_subgraph *subgraph)
 {
    struct etna_core_info *info = etna_gpu_get_core_info(subgraph->screen->npu);
 
-   if (subgraph->screen->specs.nn_core_version < 8 ||
-       !etna_core_has_feature(info, ETNA_FEATURE_FP_INIMAGE_POST_SCALE))
-      return;
+   return subgraph->screen->specs.nn_core_version >= 8 &&
+          etna_core_has_feature(info, ETNA_FEATURE_FP_INIMAGE_POST_SCALE);
+}
 
-   for (unsigned j = 0; j < 2; j++) {
-      unsigned elem_size = poperation->input_tensors[j]->dims[1] *
-                           poperation->input_tensors[j]->dims[2] *
-                           poperation->input_tensors[j]->dims[3];
-      bool dup = (j == 1 && input_tensors[0] == input_tensors[1]);
+/* Place of a tensor inside a larger one. */
+struct tensor_place {
+   bool placed;
+   unsigned parent;
+   unsigned offset;
+   unsigned size;   /* bytes of the tensor itself */
+   unsigned extent; /* bytes needed in its buffer, with everything placed in it */
+};
 
-      if (dup || tensor_used_in_etna_alias_op(etna_operations, input_tensors[j]))
-         input_tensors[j] = insert_sh_copy(subgraph, etna_operations, input_tensors[j], elem_size);
+static struct tensor_place *
+get_place(struct util_dynarray *places, unsigned idx)
+{
+   unsigned count = util_dynarray_num_elements(places, struct tensor_place);
+
+   if (idx >= count) {
+      struct tensor_place *added = util_dynarray_grow(places, struct tensor_place, idx + 1 - count);
+      memset(added, 0, (idx + 1 - count) * sizeof(*added));
    }
+
+   return util_dynarray_element(places, struct tensor_place, idx);
+}
+
+static void
+need_size(struct util_dynarray *places, unsigned idx, unsigned size, bool producer)
+{
+   struct tensor_place *place = get_place(places, idx);
+
+   if (producer || place->size == 0)
+      place->size = size;
+   place->extent = MAX2(place->extent, size);
+}
+
+/* Place input i of the operation at the offset in the parent tensor. A tensor
+ * that already has a place is copied right before the operation, and the copy
+ * is placed instead. */
+static void
+place_input(struct etna_ml_subgraph *subgraph, struct util_dynarray *places,
+            struct etna_operation *operation, unsigned i, unsigned parent, unsigned offset)
+{
+   unsigned idx = operation->input_tensors[i];
+   unsigned size = operation->input_tensor_sizes[i];
+   struct tensor_place *place;
+
+   need_size(places, idx, size, false);
+
+   if (get_place(places, idx)->placed) {
+      struct etna_operation *copy = calloc(1, sizeof(*copy));
+      unsigned copy_idx = etna_ml_allocate_tensor(subgraph);
+
+      assert(copy);
+      etna_ml_copy_layout(subgraph, copy_idx, idx);
+      etna_ml_lower_sh_copy(subgraph, size, copy);
+      copy->input_tensors[0] = idx;
+      copy->output_tensors[0] = copy_idx;
+      list_addtail(&copy->link, &operation->link);
+
+      operation->input_tensors[i] = copy_idx;
+      need_size(places, copy_idx, size, true);
+      idx = copy_idx;
+   }
+
+   place = get_place(places, idx);
+   place->placed = true;
+   place->parent = parent;
+   place->offset = offset;
+}
+
+/* Give every tensor its memory. The inputs of a concatenation are written right
+ * into its output, and the two inputs of an addition have to be adjacent, so
+ * tensors are placed inside of others, to any depth. Each tensor has at most
+ * one place, and only its own producer writes to it. */
+static void
+place_tensors(struct etna_ml_subgraph *subgraph, struct list_head *etna_operations)
+{
+   struct util_dynarray places = UTIL_DYNARRAY_INIT;
+
+   list_for_each_entry(struct etna_operation, operation, etna_operations, link) {
+      switch (operation->type) {
+      case ETNA_JOB_TYPE_CONCAT: {
+         unsigned offset = 0;
+
+         need_size(&places, operation->output_tensors[0], operation->output_tensor_sizes[0], true);
+         for (unsigned i = 0; i < operation->input_count; i++) {
+            place_input(subgraph, &places, operation, i, operation->output_tensors[0], offset);
+            offset += operation->input_tensor_sizes[i];
+         }
+         break;
+      }
+      case ETNA_JOB_TYPE_SPLIT: {
+         unsigned offset = 0;
+
+         need_size(&places, operation->input_tensors[0], operation->input_tensor_sizes[0], false);
+         for (unsigned i = 0; i < operation->output_count; i++) {
+            need_size(&places, operation->output_tensors[i], operation->output_tensor_sizes[i], true);
+            struct tensor_place *place = get_place(&places, operation->output_tensors[i]);
+            place->placed = true;
+            place->parent = operation->input_tensors[0];
+            place->offset = offset;
+            offset += operation->output_tensor_sizes[i];
+         }
+         break;
+      }
+      case ETNA_JOB_TYPE_BYPASS: {
+         need_size(&places, operation->input_tensors[0], operation->input_tensor_sizes[0], false);
+         need_size(&places, operation->output_tensors[0], operation->output_tensor_sizes[0], true);
+         struct tensor_place *place = get_place(&places, operation->output_tensors[0]);
+         place->placed = true;
+         place->parent = operation->input_tensors[0];
+         place->offset = 0;
+         break;
+      }
+      default:
+         if (operation->type == ETNA_JOB_TYPE_NN && operation->input_count > 1) { /* Add or Subtraction */
+            unsigned pair = etna_ml_allocate_tensor(subgraph);
+
+            need_size(&places, pair, operation->input_tensor_sizes[0] + operation->input_tensor_sizes[1], true);
+            place_input(subgraph, &places, operation, 0, pair, 0);
+            place_input(subgraph, &places, operation, 1, pair, operation->input_tensor_sizes[0]);
+         } else {
+            for (unsigned i = 0; i < operation->input_count; i++)
+               need_size(&places, operation->input_tensors[i], operation->input_tensor_sizes[i], false);
+         }
+         need_size(&places, operation->output_tensors[0], operation->output_tensor_sizes[0], true);
+         break;
+      }
+   }
+
+   unsigned count = util_dynarray_num_elements(&places, struct tensor_place);
+   struct tensor_place *place = util_dynarray_begin(&places);
+
+   /* The outermost tensor of each group gets a buffer for all of them. */
+   for (int pass = 0; pass < 2; pass++) {
+      for (unsigned idx = 0; idx < count; idx++) {
+         unsigned root = idx, offset = 0;
+
+         if (place[idx].size == 0)
+            continue;
+
+         while (place[root].placed) {
+            offset += place[root].offset;
+            root = place[root].parent;
+         }
+
+         if (pass == 0) {
+            place[root].extent = MAX2(place[root].extent, offset + place[idx].extent);
+         } else {
+            struct etna_ml_tensor *tensor = etna_ml_get_tensor(subgraph, idx);
+
+            etna_ml_create_tensor(subgraph, root, place[root].extent);
+            if (root != idx)
+               pipe_resource_reference(&tensor->resource, etna_ml_get_resource(subgraph, root));
+            tensor->offset = offset;
+            ML_DBG("tensor %d in %d at offset %d size %d\n", idx, root, offset, place[idx].size);
+         }
+      }
+   }
+   for (unsigned idx = 0; idx < count; idx++)
+      if (place[idx].size)
+         etna_ml_get_tensor(subgraph, idx)->size = place[idx].size;
+
+   util_dynarray_fini(&places);
 }
 
 static void
@@ -523,7 +606,6 @@ lower_operations(struct etna_ml_subgraph *subgraph,
             break;
          }
          case PIPE_ML_OPERATION_TYPE_ADD: {
-            isolate_add_inputs(subgraph, poperation, etna_operations, input_tensors);
             etna_ml_lower_add(subgraph, poperation, operation);
             operation->input_tensors[0] = input_tensors[0];
             operation->input_tensors[1] = input_tensors[1];
@@ -533,23 +615,12 @@ lower_operations(struct etna_ml_subgraph *subgraph,
             break;
          }
          case PIPE_ML_OPERATION_TYPE_CONCATENATION: {
-            struct etna_core_info *info = etna_gpu_get_core_info(subgraph->screen->npu);
-            bool isolate = subgraph->screen->specs.nn_core_version >= 8 &&
-                           etna_core_has_feature(info, ETNA_FEATURE_FP_INIMAGE_POST_SCALE);
-
             operation->type = ETNA_JOB_TYPE_CONCAT;
             assert(poperation->input_count <= MAX_TENSORS);
             for (int i = 0; i < poperation->input_count; i++) {
                unsigned elem_size = poperation->input_tensors[i]->dims[1] *
                                     poperation->input_tensors[i]->dims[2] *
                                     poperation->input_tensors[i]->dims[3];
-               if (isolate) {
-                  bool dup = false;
-                  for (int k = 0; k < i && !dup; k++)
-                     dup = (input_tensors[k] == input_tensors[i]);
-                  if (dup || tensor_has_alias_conflict(etna_operations, poperations, count, input_tensors[i]))
-                     input_tensors[i] = insert_sh_copy(subgraph, etna_operations, input_tensors[i], elem_size);
-               }
                operation->input_tensors[i] = input_tensors[i];
                operation->input_tensor_sizes[i] = elem_size;
             }
@@ -729,7 +800,6 @@ lower_operations(struct etna_ml_subgraph *subgraph,
             break;
          }
          case PIPE_ML_OPERATION_TYPE_SUBTRACT: {
-            isolate_add_inputs(subgraph, poperation, etna_operations, input_tensors);
             etna_ml_lower_add(subgraph, poperation, operation);
             operation->input_tensors[0] = input_tensors[0];
             operation->input_tensors[1] = input_tensors[1];
@@ -817,6 +887,13 @@ lower_operations(struct etna_ml_subgraph *subgraph,
             tensor->act_layout = tensor->exp_layout;
          }
       }
+   }
+
+   if (can_copy_tensors(subgraph)) {
+      place_tensors(subgraph, etna_operations);
+      if (DBG_ENABLED(ETNA_DBG_ML_MSGS))
+         dump_graph(etna_operations);
+      return;
    }
 
    list_for_each_entry(struct etna_operation, operation, etna_operations, link) {
