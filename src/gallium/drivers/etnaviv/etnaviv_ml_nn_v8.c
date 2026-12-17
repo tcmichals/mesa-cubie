@@ -213,9 +213,9 @@ etna_ml_calculate_tiling_v8(struct etna_screen *screen, const struct etna_operat
 
    /* The pooling unit has its own, smaller limit: 8 kernels per core of 64x4
     * with a 3x3 window hang the NPU. One is as fast as four, and is what the
-    * vendor's compiled models use. */
+    * vendor's compiled models use. Their tile for a wide image is 40x6. */
    if (operation->max_pool) {
-      tile_width = MIN2(output_width, 64);
+      tile_width = output_width + operation->max_pool - 2 > 64 ? 40 : output_width;
       tile_height = MIN2(output_height, 6);
       superblocks = DIV_ROUND_UP(output_channels, etna_ml_get_core_info(screen)->nn_core_count);
    }

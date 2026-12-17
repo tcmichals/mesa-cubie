@@ -487,7 +487,7 @@ nn_max_pool_supported(const struct pipe_ml_operation *poperation)
 
    return !(off && off[0] && strcmp(off, "0") != 0) &&
           (size == 2 || size == 3) &&
-          width <= 64 && /* wider than one tile is not tested */
+          width <= 161 && /* the widest one tested */
           poperation->pooling.filter_height == size &&
           poperation->pooling.stride_x == 2 &&
           poperation->input_tensors[0]->dims[3] > 1;
