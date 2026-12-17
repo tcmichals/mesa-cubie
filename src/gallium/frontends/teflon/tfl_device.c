@@ -257,6 +257,29 @@ tensor_in_int_array(const TfLiteIntArray *arr, int tensor_idx)
    return false;
 }
 
+/*
+ * The drivers compile weights and biases into the command stream, so both have
+ * to be there and constant. TFLite allows a missing bias and weights that are
+ * computed at run time.
+ */
+static bool
+has_constant_weights(TfLiteContext *tf_context, TfLiteNode *node)
+{
+   if (node->inputs->size < 3)
+      return false;
+
+   for (unsigned i = 1; i < 3; i++) {
+      int index = node->inputs->data[i];
+
+      if (index < 0 ||
+          tf_context->tensors[index].allocation_type != kTfLiteMmapRo ||
+          tf_context->tensors[index].data.data == NULL)
+         return false;
+   }
+
+   return true;
+}
+
 static bool
 fill_operation(struct teflon_delegate *delegate, TfLiteContext *tf_context, TfLiteNode *node, TfLiteRegistration *node_registration, struct pipe_ml_operation *operation)
 {
@@ -275,6 +298,9 @@ fill_operation(struct teflon_delegate *delegate, TfLiteContext *tf_context, TfLi
    switch (node_registration->builtin_code) {
    case kTfLiteBuiltinConv2d:
    case kTfLiteBuiltinDepthwiseConv2d: {
+      if (!has_constant_weights(tf_context, node))
+         return false;
+
       operation->type = PIPE_ML_OPERATION_TYPE_CONVOLUTION;
       operation->conv.weight_tensor = &tensors[node->inputs->data[1]];
       operation->conv.bias_tensor = &tensors[node->inputs->data[2]];
@@ -290,13 +316,8 @@ fill_operation(struct teflon_delegate *delegate, TfLiteContext *tf_context, TfLi
          assert(params->activation == kTfLiteActNone ||
                 params->activation == kTfLiteActRelu ||
                 params->activation == kTfLiteActRelu6);
-         if (node_registration->version >= 2) {
-            operation->conv.dilation_width_factor = params->dilation_width_factor;
-            operation->conv.dilation_height_factor = params->dilation_height_factor;
-         } else {
-            operation->conv.dilation_width_factor = 1;
-            operation->conv.dilation_height_factor = 1;
-         }
+         operation->conv.dilation_width_factor = params->dilation_width_factor;
+         operation->conv.dilation_height_factor = params->dilation_height_factor;
          operation->conv.stride_x = params->stride_width;
          operation->conv.stride_y = params->stride_height;
          if (params->padding == kTfLitePaddingSame) {
@@ -322,13 +343,8 @@ fill_operation(struct teflon_delegate *delegate, TfLiteContext *tf_context, TfLi
          assert(params->activation == kTfLiteActNone ||
                 params->activation == kTfLiteActRelu ||
                 params->activation == kTfLiteActRelu6);
-         if (node_registration->version >= 2) {
-            operation->conv.dilation_width_factor = params->dilation_width_factor;
-            operation->conv.dilation_height_factor = params->dilation_height_factor;
-         } else {
-            operation->conv.dilation_width_factor = 1;
-            operation->conv.dilation_height_factor = 1;
-         }
+         operation->conv.dilation_width_factor = params->dilation_width_factor;
+         operation->conv.dilation_height_factor = params->dilation_height_factor;
          operation->conv.stride_x = params->stride_width;
          operation->conv.stride_y = params->stride_height;
          if (params->padding == kTfLitePaddingSame) {
@@ -407,6 +423,9 @@ fill_operation(struct teflon_delegate *delegate, TfLiteContext *tf_context, TfLi
    case kTfLiteBuiltinConcatenation: {
       TfLiteConcatenationParams *params = node->builtin_data;
 
+      if (params->activation != kTfLiteActNone)
+         return false;
+
       operation->type = PIPE_ML_OPERATION_TYPE_CONCATENATION;
       operation->conc.axis = params->axis;
       break;
@@ -445,9 +464,25 @@ fill_operation(struct teflon_delegate *delegate, TfLiteContext *tf_context, TfLi
           tf_context->tensors[node->inputs->data[0]].type != kTfLiteUInt8)
          return false;
 
+      if (!has_constant_weights(tf_context, node))
+         return false;
+
       operation->type = PIPE_ML_OPERATION_TYPE_FULLY_CONNECTED;
       operation->fcon.weight_tensor = &tensors[node->inputs->data[1]];
       operation->fcon.bias_tensor = &tensors[node->inputs->data[2]];
+
+      TfLiteFullyConnectedParams *params = (TfLiteFullyConnectedParams *)node->builtin_data;
+
+      if (params->activation != kTfLiteActNone &&
+          params->activation != kTfLiteActRelu &&
+          params->activation != kTfLiteActRelu6)
+         return false;
+
+      operation->fcon.relu = params->activation == kTfLiteActRelu ||
+                             params->activation == kTfLiteActRelu6;
+
+      if (params->activation == kTfLiteActRelu6)
+         return fused_relu6_supported(&tf_context->tensors[node->outputs->data[0]]);
       break;
    }
    case kTfLiteBuiltinReshape: {
