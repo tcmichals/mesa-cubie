@@ -30,6 +30,10 @@ etna_ml_conv_native_stride2(struct etna_screen *screen,
                             const struct pipe_ml_operation *poperation);
 
 bool
+etna_ml_conv_shape_supported(struct etna_screen *screen,
+                             const struct pipe_ml_operation *poperation);
+
+bool
 etna_ml_conv_padding_supported(struct etna_screen *screen,
                                const struct pipe_ml_operation *poperation);
 

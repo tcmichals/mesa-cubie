@@ -943,6 +943,35 @@ nn_spatial_dims_supported(const struct pipe_tensor *t)
 }
 
 static bool
+same_dims(const struct pipe_tensor *a, const struct pipe_tensor *b)
+{
+   return memcmp(a->dims, b->dims, sizeof(a->dims)) == 0;
+}
+
+static bool
+concatenation_supported(const struct pipe_ml_operation *operation)
+{
+   struct pipe_tensor *out = operation->output_tensors[0];
+
+   if (operation->conc.axis != 3 && operation->conc.axis != -1)
+      return false;
+
+   if (out->dims[0] != 1 || !tensor_quantization_supported(out))
+      return false;
+
+   /* The inputs are placed in the output as they are, nothing rescales them. */
+   for (unsigned i = 0; i < operation->input_count; i++) {
+      struct pipe_tensor *in = operation->input_tensors[i];
+
+      if (!tensor_quantization_supported(in) ||
+          in->scale != out->scale || in->zero_point != out->zero_point)
+         return false;
+   }
+
+   return true;
+}
+
+static bool
 conv_weight_quant_supported(struct etna_screen *screen,
                             struct etna_core_info *info,
                             const struct pipe_tensor *weight_tensor,
@@ -994,6 +1023,9 @@ etna_ml_operation_supported(struct pipe_ml_device *pdevice,
              output_tensor->dims[2] * operation->conv.stride_y > 8191)
             break;
 
+         if (!etna_ml_conv_shape_supported(screen, operation))
+            break;
+
          if (!etna_ml_conv_padding_supported(screen, operation))
             break;
 
@@ -1042,23 +1074,21 @@ etna_ml_operation_supported(struct pipe_ml_device *pdevice,
          if (screen->specs.nn_core_version >= 8 && in0->dims[3] > 512)
             break;
 
+         /* No broadcasting, one batch. */
          supported = in0->data == NULL &&
                      in1->data == NULL &&
+                     in0->dims[0] == 1 &&
+                     same_dims(in0, in1) &&
+                     same_dims(in0, operation->output_tensors[0]) &&
                      in0->index != in1->index &&
                      tensor_quantization_supported(in0) &&
                      tensor_quantization_supported(in1) &&
                      tensor_quantization_supported(operation->output_tensors[0]);
          break;
       }
-      case PIPE_ML_OPERATION_TYPE_CONCATENATION: {
-         supported = true;
-
-         if (operation->conc.axis != 3 &&
-             operation->conc.axis != -1)
-            supported = false;
-
+      case PIPE_ML_OPERATION_TYPE_CONCATENATION:
+         supported = concatenation_supported(operation);
          break;
-      }
       case PIPE_ML_OPERATION_TYPE_SPLIT: {
          supported = true;
 
@@ -1098,6 +1128,10 @@ etna_ml_operation_supported(struct pipe_ml_device *pdevice,
           * Measured on the HW_V83 NN engine only. */
          supported = screen->specs.nn_core_version >= 8 &&
                      operation->pooling.type == PIPE_ML_POOLING_TYPE_AVG &&
+                     in->dims[0] == 1 &&
+                     operation->pooling.filter_height * operation->pooling.filter_width > 1 &&
+                     (global ||
+                      operation->pooling.filter_height == operation->pooling.filter_width) &&
                      operation->pooling.padding_top == 0 &&
                      operation->pooling.padding_bottom == 0 &&
                      operation->pooling.padding_left == 0 &&
@@ -1112,7 +1146,15 @@ etna_ml_operation_supported(struct pipe_ml_device *pdevice,
          break;
       }
       case PIPE_ML_OPERATION_TYPE_FULLY_CONNECTED: {
-         supported = operation->input_tensors[0]->dims[3] < 1280;
+         const struct pipe_tensor *in = operation->input_tensors[0];
+         const struct pipe_tensor *weights = operation->fcon.weight_tensor;
+
+         /* One input vector, as long as a row of the weights, and per-tensor
+          * quantization. */
+         supported = in->dims[0] == 1 && in->dims[1] == 1 && in->dims[2] == 1 &&
+                     in->dims[3] == weights->dims[3] &&
+                     in->dims[3] < 1280 &&
+                     weights->scales == NULL && weights->zero_points == NULL;
          break;
       }
       case PIPE_ML_OPERATION_TYPE_TRANSPOSE: {

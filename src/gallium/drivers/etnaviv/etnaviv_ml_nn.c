@@ -587,6 +587,58 @@ is_same_padding(unsigned input_size, unsigned filter_size, unsigned stride,
 }
 
 /*
+ * Whether the NN lowering handles the shape of this convolution. Anything
+ * declined here would be lowered to a job with wrong output or one that hangs.
+ */
+bool
+etna_ml_conv_shape_supported(struct etna_screen *screen,
+                             const struct pipe_ml_operation *poperation)
+{
+   const struct pipe_tensor *input = poperation->input_tensors[0];
+   const struct pipe_tensor *output = poperation->output_tensors[0];
+   const struct pipe_tensor *weights = poperation->conv.weight_tensor;
+   unsigned kernel_size = weights->dims[1];
+   bool is_v8 = screen->specs.nn_core_version >= 8;
+
+   if (input->dims[0] != 1)
+      return false;
+
+   /* The lowering only keeps one kernel size and one stride. */
+   if (weights->dims[1] != weights->dims[2] ||
+       poperation->conv.stride_x != poperation->conv.stride_y ||
+       poperation->conv.stride_x > 2)
+      return false;
+
+   if (poperation->conv.depthwise) {
+      /* No depth multiplier. */
+      if (output->dims[3] != input->dims[3])
+         return false;
+
+      if (is_v8 && (kernel_size == 1 ||
+                    (poperation->conv.stride_x == 2 && kernel_size > 8)))
+         return false;
+   } else if (weights->dims[3] != input->dims[3]) {
+      /* No grouped convolutions. */
+      return false;
+   }
+
+   /* Largest kernel measured to be correct on the A733. */
+   if (is_v8 && kernel_size > 11)
+      return false;
+
+   /* strided_to_normal() only has the SAME padding of 3x3 and 5x5 kernels. */
+   if (poperation->conv.stride_x == 2 && !poperation->conv.depthwise &&
+       !poperation->conv.pointwise &&
+       (poperation->conv.padding_top || poperation->conv.padding_bottom ||
+        poperation->conv.padding_left || poperation->conv.padding_right) &&
+       kernel_size != 3 && kernel_size != 5 &&
+       !etna_ml_conv_native_stride2(screen, poperation))
+      return false;
+
+   return true;
+}
+
+/*
  * Whether the NN lowering honours the padding of this convolution. No padding
  * and TFLite's SAME padding always pass. Other amounts (a PAD folded into the
  * convolution) need the start offset that create_nn_config() programs from
@@ -1041,6 +1093,7 @@ etna_ml_lower_fully_connected(struct etna_ml_subgraph *subgraph,
    operation->depthwise = false;
    operation->pointwise = false;
    operation->fully_connected = true;
+   operation->relu = poperation->fcon.relu;
    operation->pooling_first_pixel = false;
    operation->padding_same = false;
    operation->stride = 1;
