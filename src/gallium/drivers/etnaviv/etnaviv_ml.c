@@ -490,7 +490,10 @@ nn_max_pool_supported(const struct pipe_ml_operation *poperation)
           width <= 161 && /* the widest one tested */
           poperation->pooling.filter_height == size &&
           poperation->pooling.stride_x == 2 &&
-          poperation->input_tensors[0]->dims[3] > 1;
+          /* Every core gets a kernel. A 66x40x3 image with a 3x3 window, which
+           * leaves five of the eight cores without one, hangs the NPU; the same
+           * image with 24 channels does not. */
+          poperation->input_tensors[0]->dims[3] % 8 == 0;
 }
 
 /* Place input i of the operation at the offset in the parent tensor. A tensor
