@@ -639,7 +639,10 @@ static void encode_superblock(struct etna_ml_subgraph *subgraph, const struct et
          if (operation->depthwise) {
             oc = first_channel + kernel * nn_core_count;
 
-            if (output_channels > 1 && oc >= (output_channels - output_channels % nn_core_count))
+            /* With fewer channels than cores there is one kernel per core
+             * and first_channel is already right. */
+            if (output_channels > nn_core_count &&
+                oc >= (output_channels - output_channels % nn_core_count))
                oc -= nn_core_count - output_channels % nn_core_count;
          } else
             oc = first_channel + kernel;
