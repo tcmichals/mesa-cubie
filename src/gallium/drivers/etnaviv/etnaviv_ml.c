@@ -470,6 +470,7 @@ lower_pass_through(struct etna_ml_subgraph *subgraph, unsigned size,
    }
 
    etna_ml_lower_convolution(subgraph, &conv, operation);
+   operation->pass_through = true;
    free(weights.data);
    free(bias.data);
    return true;

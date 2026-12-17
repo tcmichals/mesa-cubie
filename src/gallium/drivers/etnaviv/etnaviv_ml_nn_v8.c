@@ -111,6 +111,59 @@ calc_interleave_mode(unsigned tile_width, unsigned weight_height)
    return 1;
 }
 
+/* Tile size and kernel groups of a normal convolution on HW_V83. Limits, from
+ * 432 measured layer and tile combinations and the vendor's compiled models:
+ *  - the input of a tile fits 9 lines of 72 pixels, counted as an area,
+ *  - a core holds 32 units of 64 output pixels, and at most 16 kernels.
+ * The widest tile is the fastest. Of the heights, take the one that computes the
+ * fewest units for the whole image, then the one that reads the input the fewest
+ * times: within 4 % of the best measured choice. ETNA_ML_NO_BIG_TILES=1 disables. */
+static bool
+calculate_tiling_v83(struct etna_screen *screen, const struct etna_operation *operation,
+                     unsigned width, unsigned height,
+                     unsigned *tile_width, unsigned *tile_height, unsigned *superblocks)
+{
+   struct etna_core_info *info = etna_gpu_get_core_info(screen->npu);
+   const char *off = getenv("ETNA_ML_NO_BIG_TILES");
+   unsigned kernels = DIV_ROUND_UP(operation->output_channels, info->npu.nn_core_count);
+   unsigned halved = operation->native_stride2 ? 1 : 0;
+   unsigned area = info->npu.nn_input_buffer_depth * (MAX_TILE_WIDTH + 8);
+   unsigned border = operation->weight_width - 1 - halved;
+   unsigned best_units = UINT_MAX, best_groups = UINT_MAX;
+   /* Measured on YOLOv8n: copies and LUT jobs are fastest with 64x3. */
+   unsigned w = MIN2(width, operation->pass_through || operation->has_sp_lut ? 64 : 80);
+   unsigned max_units = operation->pass_through ? 3 : 7;
+
+   if (!etna_core_has_feature(info, ETNA_FEATURE_FP_INIMAGE_POST_SCALE) ||
+       operation->addition || operation->depthwise || operation->pooling_first_pixel ||
+       operation->weight_width != operation->weight_height ||
+       operation->weight_width < 1 + halved ||
+       (off && off[0] && strcmp(off, "0") != 0))
+      return false;
+
+   for (unsigned h = 1 + halved; h <= height; h += 1 + halved) {
+      unsigned units = DIV_ROUND_UP(DIV_ROUND_UP(w * h, 1 << (2 * halved)), 64);
+
+      if ((w + border) * (h + border) > area || units > max_units)
+         break;
+
+      unsigned per_core = MIN2(info->npu.nn_accum_buffer_depth / units, 16);
+      unsigned groups = DIV_ROUND_UP(kernels, per_core);
+      unsigned rows = DIV_ROUND_UP(height, h);
+
+      if (rows * units < best_units ||
+          (rows * units == best_units && rows * groups < best_groups)) {
+         best_units = rows * units;
+         best_groups = rows * groups;
+         *tile_width = w;
+         *tile_height = h;
+         *superblocks = groups;
+      }
+   }
+
+   return best_units != UINT_MAX;
+}
+
 unsigned
 etna_ml_calculate_tiling_v8(struct etna_screen *screen, const struct etna_operation *operation, unsigned *tile_width_out, unsigned *tile_height_out)
 {
@@ -153,6 +206,9 @@ etna_ml_calculate_tiling_v8(struct etna_screen *screen, const struct etna_operat
    tile_height = MAX2(tile_height, operation->native_stride2 ? 2 : 1);
 
    superblocks = calc_superblocks(screen, operation, tile_width, tile_height, interleave_mode);
+
+   calculate_tiling_v83(screen, operation, output_width, output_height,
+                        &tile_width, &tile_height, &superblocks);
 
    if (tile_width_out)
       *tile_width_out = tile_width;
@@ -724,7 +780,7 @@ create_bo(struct etna_ml_subgraph *subgraph, const struct etna_operation *operat
  */
 
 #define ETNA_ML_CACHE_MAGIC   0x45544E41u
-#define ETNA_ML_CACHE_VERSION 7u
+#define ETNA_ML_CACHE_VERSION 8u
 
 struct coeff_cache_file_header {
    uint32_t magic;
@@ -800,10 +856,14 @@ coeff_cache_compute_hash(struct etna_ml_subgraph *subgraph,
    coeff_hash_u32(hash, subgraph->screen->info->customer_id);
    coeff_hash_u32(hash, etna_core_has_feature(info, ETNA_FEATURE_FP_INIMAGE_POST_SCALE));
 
+   /* The kernels are grouped by the tile size. */
+   coeff_hash_u32(hash, etna_ml_calculate_tiling_v8(subgraph->screen, operation, NULL, NULL));
+
    /* Operation shape and quantisation parameters. */
    coeff_hash_u32(hash, operation->addition);
    coeff_hash_u32(hash, operation->depthwise);
    coeff_hash_u32(hash, operation->pointwise);
+   coeff_hash_u32(hash, operation->pass_through);
    coeff_hash_u32(hash, operation->fully_connected);
    coeff_hash_u32(hash, operation->pooling_first_pixel);
    coeff_hash_u32(hash, operation->native_stride2);

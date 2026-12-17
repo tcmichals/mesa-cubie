@@ -165,6 +165,7 @@ struct etna_operation {
    bool addition;
    bool depthwise;
    bool pointwise;
+   bool pass_through; /* 1x1 convolution that copies its input */
    bool fully_connected;
    bool pooling_first_pixel;
    bool native_stride2; /* HW_V83: the NN engine does the stride itself */
