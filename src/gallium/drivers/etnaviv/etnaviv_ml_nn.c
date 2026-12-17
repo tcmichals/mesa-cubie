@@ -1381,6 +1381,9 @@ create_nn_config(struct etna_ml_subgraph *subgraph, const struct etna_operation 
          map->further2 = 0x80025000u;
          map->further4 = fui((float)(255 - (int)operation->sp_pre_zero_point));
          map->further5 = fui((float)(-(int)operation->sp_pre_zero_point));
+         /* ALU function 7, run the Stream Processor program. Without it the
+          * output is the plain convolution, clamped. */
+         map->unused9 = 0xe;
       }
    }
 
@@ -1418,7 +1421,7 @@ create_nn_config(struct etna_ml_subgraph *subgraph, const struct etna_operation 
        * binaries also set 0xe, on the stride 1 convolutions as well; with
        * the rest of this descriptor that hangs the NPU. */
       if (operation->native_stride2)
-         map->unused9 = 0x10;
+         map->unused9 |= 0x10;
    } else if (operation->padding_same) {
       if (operation->stride == 1 && weight_width > 2) {
 

@@ -724,7 +724,7 @@ create_bo(struct etna_ml_subgraph *subgraph, const struct etna_operation *operat
  */
 
 #define ETNA_ML_CACHE_MAGIC   0x45544E41u
-#define ETNA_ML_CACHE_VERSION 6u
+#define ETNA_ML_CACHE_VERSION 7u
 
 struct coeff_cache_file_header {
    uint32_t magic;
@@ -1093,6 +1093,10 @@ fill_biases(struct etna_ml_subgraph *subgraph, const struct etna_operation *oper
    }
 
    if (operation->has_sp_lut) {
+      /* The LUT starts on a 64 byte boundary after the biases. */
+      while ((uintptr_t)map & 63)
+         *map++ = 0;
+
       memset(map, 0, 768 * sizeof(uint32_t));
       map += 768;
 

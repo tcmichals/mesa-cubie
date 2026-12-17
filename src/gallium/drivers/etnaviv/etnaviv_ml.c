@@ -1035,6 +1035,9 @@ etna_ml_operation_supported(struct pipe_ml_device *pdevice,
                 !etna_core_has_feature(info, ETNA_FEATURE_FP_INIMAGE_POST_SCALE) ||
                 operation->conv.depthwise || operation->conv.relu ||
                 operation->conv.lut_pre_scale <= 0.0f ||
+                /* The Stream Processor path scales every channel with the
+                 * scale of the first one. */
+                weight_tensor->scales != NULL ||
                 (no_sp && no_sp[0] && strcmp(no_sp, "0") != 0))
                break;
          }
