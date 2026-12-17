@@ -112,8 +112,9 @@ calc_interleave_mode(unsigned tile_width, unsigned weight_height)
 }
 
 /* Tile size and kernel groups of a normal convolution on HW_V83. Limits, from
- * 432 measured layer and tile combinations and the vendor's compiled models:
- *  - the input of a tile fits 9 lines of 72 pixels, counted as an area,
+ * measured layer and tile combinations and the vendor's compiled models:
+ *  - the input of a tile is at most 640 pixels: 9 lines of 72 less 8. The
+ *    output was right up to 640 and wrong in most cases from 644 on,
  *  - a core holds 32 units of 64 output pixels, and at most 16 kernels.
  * The widest tile is the fastest. Of the heights, take the one that computes the
  * fewest units for the whole image, then the one that reads the input the fewest
@@ -127,7 +128,7 @@ calculate_tiling_v83(struct etna_screen *screen, const struct etna_operation *op
    const char *off = getenv("ETNA_ML_NO_BIG_TILES");
    unsigned kernels = DIV_ROUND_UP(operation->output_channels, info->npu.nn_core_count);
    unsigned halved = operation->native_stride2 ? 1 : 0;
-   unsigned area = info->npu.nn_input_buffer_depth * (MAX_TILE_WIDTH + 8);
+   unsigned area = info->npu.nn_input_buffer_depth * (MAX_TILE_WIDTH + 8) - 8;
    unsigned border = operation->weight_width - 1 - halved;
    unsigned best_units = UINT_MAX, best_groups = UINT_MAX;
    /* Measured on YOLOv8n: copies and LUT jobs are fastest with 64x3. */
