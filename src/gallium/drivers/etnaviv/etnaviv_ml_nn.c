@@ -1742,6 +1742,15 @@ nn_job_depends(const struct etna_vip_instruction *a, const struct etna_vip_instr
    return bo_ranges_overlap(&b->write, &a->write);
 }
 
+/* Whether everything that NN job b reads is exactly what job a writes. */
+static bool
+nn_job_reads_output_of(const struct etna_vip_instruction *a, const struct etna_vip_instruction *b)
+{
+   return b->num_reads == 1 && b->reads[0].bo == a->write.bo &&
+          b->reads[0].offset == a->write.offset &&
+          b->reads[0].size == a->write.size && a->write.size != 0;
+}
+
 static void
 or_further6(struct etna_vip_instruction *instruction, uint32_t bits)
 {
@@ -1776,6 +1785,9 @@ or_further6(struct etna_vip_instruction *instruction, uint32_t bits)
  *    has finished;
  *  - a job that depends on the previous one (RAW, WAR or WAW, by BO byte
  *    range) gets bit 12, so it starts after the previous job has finished;
+ *    when it reads more than exactly that job's output (a concatenation, the
+ *    two inputs of an addition) it also gets bit 11, as in the vendor
+ *    binaries: with bit 12 alone it read the previous output too early;
  *  - a job that depends on an older job k that may still be running (job
  *    k + 1 neither had bit 12 nor followed an address + 0) ends the overlap
  *    before it: the previous job uses address + 0. With
@@ -1846,6 +1858,8 @@ etna_ml_nn_plan_overlap(struct etna_ml_subgraph *subgraph)
          ops[i - 1].nn_overlap = true;
          if (dep_prev) {
             further6 |= NN_FURTHER6_WAIT_PREV;
+            if (!nn_job_reads_output_of(&ops[i - 1], &ops[i]))
+               further6 |= NN_FURTHER6_WAIT_OLDER;
             started_after_prev[i] = true;
          }
       }
