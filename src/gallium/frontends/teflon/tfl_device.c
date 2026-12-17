@@ -366,6 +366,20 @@ fill_operation(struct teflon_delegate *delegate, TfLiteContext *tf_context, TfLi
       }
       operation->conv.pointwise = operation->conv.weight_tensor->dims[1] == 1 &&
                                   operation->conv.weight_tensor->dims[2] == 1;
+
+      /* check_concat_rescale_support() gave the output another quantization:
+       * still saturate where the model does. */
+      const TfLiteTensor *out_tf = &tf_context->tensors[node->outputs->data[0]];
+      const struct pipe_tensor *out = operation->output_tensors[0];
+      if (out_tf->params.scale > 0.0f && out->scale > 0.0f &&
+          (out_tf->params.scale != out->scale || out_tf->params.zero_point != out->zero_point)) {
+         float ratio = out_tf->params.scale / out->scale;
+         int q_min = out_tf->type == kTfLiteInt8 ? INT8_MIN : 0;
+
+         operation->conv.has_clamp = true;
+         operation->conv.clamp_min = (q_min - out_tf->params.zero_point) * ratio;
+         operation->conv.clamp_max = (q_min + 255 - out_tf->params.zero_point) * ratio;
+      }
       break;
    }
    case kTfLiteBuiltinMaxPool2d:

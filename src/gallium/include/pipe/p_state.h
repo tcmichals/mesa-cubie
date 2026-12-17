@@ -1146,6 +1146,15 @@ struct pipe_ml_operation
          unsigned dilation_height_factor;
 
          /**
+          * Clamp the result to this range, in steps of the output scale and
+          * relative to the output zero point. Used when the output tensor has
+          * a wider range than the model gave it.
+          */
+         bool has_clamp;
+         float clamp_min;
+         float clamp_max;
+
+         /**
           * Fused 8-bit post-convolution LUT activation (e.g. SiLU via NN SP).
           */
          bool has_lut;

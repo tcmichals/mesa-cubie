@@ -164,6 +164,9 @@ struct etna_operation {
    bool native_stride2; /* HW_V83: the NN engine does the stride itself */
    bool padding_same;
    bool relu;
+   bool has_clamp;
+   float clamp_min;
+   float clamp_max;
    bool has_sp_lut;
    float sp_pre_scale;
    uint8_t sp_pre_zero_point;

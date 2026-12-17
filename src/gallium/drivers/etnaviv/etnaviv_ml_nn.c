@@ -735,6 +735,10 @@ etna_ml_lower_convolution(struct etna_ml_subgraph *subgraph,
    operation->output_zero_point = etna_tensor_zero_point(poperation->output_tensors[0]);
    operation->output_scale = poperation->output_tensors[0]->scale;
 
+   operation->has_clamp = poperation->conv.has_clamp;
+   operation->clamp_min = poperation->conv.clamp_min;
+   operation->clamp_max = poperation->conv.clamp_max;
+
    operation->has_sp_lut = poperation->conv.has_lut;
    if (operation->has_sp_lut) {
       operation->sp_pre_scale = poperation->conv.lut_pre_scale;
@@ -1610,6 +1614,11 @@ create_nn_config(struct etna_ml_subgraph *subgraph, const struct etna_operation 
          map->image_cache_start_address = 0x0;
          map->image_cache_end_address = 0x800;
       }
+   }
+
+   if (has_fp_post_scale && operation->has_clamp && !operation->has_sp_lut) {
+      map->further4 = fui(operation->clamp_max);
+      map->further5 = fui(operation->clamp_min);
    }
 
    if (nn_core_version == 8)
