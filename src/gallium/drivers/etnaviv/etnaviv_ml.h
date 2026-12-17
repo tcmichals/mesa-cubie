@@ -117,6 +117,7 @@ struct etna_vip_instruction {
    struct etna_ml_bo_range write;
    bool nn_overlap;
    bool has_sp_lut;
+   char label[96]; /* for ETNA_ML_PROFILE */
 
    /* CPU-staged TP job done while the inputs are copied in. Its result is
     * written to the NPU buffer only when cpu_staged_write is set (a job that

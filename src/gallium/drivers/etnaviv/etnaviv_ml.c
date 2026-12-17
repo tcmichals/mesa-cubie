@@ -12,6 +12,7 @@
 #include "pipe/p_state.h"
 #include <sys/time.h>
 
+#include "util/os_time.h"
 #include "util/u_inlines.h"
 
 #include "etnaviv_context.h"
@@ -1441,6 +1442,57 @@ etna_ml_operation_supported(struct pipe_ml_device *pdevice,
    return supported;
 }
 
+/* ETNA_ML_PROFILE=1: run the jobs one at a time and print the time of each.
+ * The sum is larger than a normal invoke: every job waits for the CPU. */
+static bool
+profile_enabled(void)
+{
+   const char *env = getenv("ETNA_ML_PROFILE");
+   return env && env[0] && strcmp(env, "0") != 0;
+}
+
+static void
+set_label(struct etna_vip_instruction *instruction, const struct etna_operation *operation)
+{
+   static const char *tp[] = {
+      [ETNA_ML_TP_TRANSPOSE] = "cpu-transpose", [ETNA_ML_TP_DETRANSPOSE] = "cpu-detranspose",
+      [ETNA_ML_TP_RESHUFFLE] = "cpu-reshuffle", [ETNA_ML_TP_PAD] = "cpu-pad",
+      [ETNA_ML_TP_RELU] = "relu", [ETNA_ML_TP_ABSOLUTE] = "abs", [ETNA_ML_TP_LOGISTIC] = "logistic",
+      [ETNA_ML_TP_MAX_POOL] = "cpu-maxpool", [ETNA_ML_TP_RESIZE_2X] = "cpu-resize",
+   };
+   const char *name;
+
+   if (operation->type == ETNA_JOB_TYPE_TP)
+      name = tp[operation->tp_type];
+   else if (operation->type == ETNA_JOB_TYPE_SH)
+      name = operation->sh_type == ETNA_ML_SH_LUT ? "sh-lut" : "sh-copy";
+   else if (operation->addition)
+      name = "nn-add";
+   else if (operation->depthwise)
+      name = "nn-dw";
+   else
+      name = operation->has_sp_lut ? "nn-conv-lut" : "nn-conv";
+
+   snprintf(instruction->label, sizeof(instruction->label), "%s %ux%ux%u>%ux%ux%u k%ux%u s%u",
+            name, operation->input_width, operation->input_height, operation->input_channels,
+            operation->output_width, operation->output_height, operation->output_channels,
+            operation->weight_width, operation->weight_height, operation->stride);
+}
+
+static void
+profile_job(struct pipe_context *pctx, const char *label, struct pipe_resource *output,
+            int64_t *last)
+{
+   if (output) {
+      struct pipe_transfer *transfer = NULL;
+      pipe_buffer_map(pctx, output, PIPE_MAP_READ, &transfer);
+      pipe_buffer_unmap(pctx, transfer);
+   }
+   int64_t now = os_time_get_nano();
+   fprintf(stderr, "etnaviv/ml: profile %8.3f ms  %s\n", (now - *last) / 1e6, label);
+   *last = now;
+}
+
 struct pipe_ml_subgraph *
 etna_ml_subgraph_create(struct pipe_ml_device *pdevice,
                         const struct pipe_ml_operation *poperations,
@@ -1492,6 +1544,9 @@ etna_ml_subgraph_create(struct pipe_ml_device *pdevice,
          case ETNA_JOB_TYPE_BYPASS:
             continue;
       }
+
+      if (profile_enabled())
+         set_label(&instruction, operation);
 
       util_dynarray_append(&subgraph->operations, instruction);
    }
@@ -1832,7 +1887,13 @@ etna_ml_subgraph_invoke(struct pipe_context *pctx, struct pipe_ml_subgraph *psub
    if (replan)
       plan_input_staging(subgraph, tp_core_count, inputs_count, input_idxs);
 
+   bool profile = profile_enabled();
+   bool batching = !DBG_ENABLED(ETNA_DBG_NPU_NO_BATCHING) && !profile;
+   int64_t last = os_time_get_nano();
+
    stage_inputs(pctx, subgraph, inputs, is_signed);
+   if (profile)
+      profile_job(pctx, "copy inputs (with staged transposes)", NULL, &last);
 
    static unsigned i = 0;
    util_dynarray_foreach(&subgraph->operations, struct etna_vip_instruction, operation) {
@@ -1873,7 +1934,7 @@ etna_ml_subgraph_invoke(struct pipe_context *pctx, struct pipe_ml_subgraph *psub
 
       if (operation->type == ETNA_JOB_TYPE_TP && tp_core_count == 0) {
          if (has_gpu_cmds) {
-            if (!DBG_ENABLED(ETNA_DBG_NPU_NO_BATCHING))
+            if (batching)
                close_batch(pctx);
             pctx->flush(pctx, NULL, 0);
             stream = ctx->stream;
@@ -1882,6 +1943,8 @@ etna_ml_subgraph_invoke(struct pipe_context *pctx, struct pipe_ml_subgraph *psub
          }
 
          etna_ml_execute_operation_tp_cpu(pctx, operation);
+         if (profile)
+            profile_job(pctx, operation->label, NULL, &last);
 
          if (DBG_ENABLED(ETNA_DBG_DUMP_SHADERS)) {
             struct pipe_transfer *transfer = NULL;
@@ -1894,7 +1957,7 @@ etna_ml_subgraph_invoke(struct pipe_context *pctx, struct pipe_ml_subgraph *psub
          continue;
       }
 
-      if (!has_gpu_cmds && !DBG_ENABLED(ETNA_DBG_NPU_NO_BATCHING)) {
+      if (!has_gpu_cmds && batching) {
          /* These zeroes match the blob's cmdstream. They are here to make diff'ing easier.*/
          etna_cmd_stream_emit(stream, 0x0);
          etna_cmd_stream_emit(stream, 0x0);
@@ -1907,7 +1970,7 @@ etna_ml_subgraph_invoke(struct pipe_context *pctx, struct pipe_ml_subgraph *psub
          has_gpu_cmds = true;
       }
 
-      if (DBG_ENABLED(ETNA_DBG_NPU_NO_BATCHING)) {
+      if (!batching) {
          /* These zeroes match the blob's cmdstream. They are here to make diff'ing easier.*/
          etna_cmd_stream_emit(stream, 0x0);
          etna_cmd_stream_emit(stream, 0x0);
@@ -1950,7 +2013,7 @@ etna_ml_subgraph_invoke(struct pipe_context *pctx, struct pipe_ml_subgraph *psub
             UNREACHABLE("Unsupported ML operation type");
       }
 
-      if (DBG_ENABLED(ETNA_DBG_NPU_NO_BATCHING)) {
+      if (!batching) {
          ML_DBG("Running operation %d - %d\n", i, operation->type);
          close_batch(pctx);
 
@@ -1967,6 +2030,9 @@ etna_ml_subgraph_invoke(struct pipe_context *pctx, struct pipe_ml_subgraph *psub
             pipe_buffer_unmap(pctx, transfer);
          }
 
+         if (profile)
+            profile_job(pctx, operation->label, operation->output, &last);
+
          stream = ctx->stream;
          has_gpu_cmds = false;
          sp_prog_loaded = false;
@@ -1975,7 +2041,7 @@ etna_ml_subgraph_invoke(struct pipe_context *pctx, struct pipe_ml_subgraph *psub
       i++;
    }
 
-   if (has_gpu_cmds && !DBG_ENABLED(ETNA_DBG_NPU_NO_BATCHING))
+   if (has_gpu_cmds && batching)
       close_batch(pctx);
 
    if (has_gpu_cmds && DBG_ENABLED(ETNA_DBG_FLUSH_ALL))
@@ -2029,6 +2095,8 @@ etna_ml_subgraph_read_outputs(struct pipe_context *context, struct pipe_ml_subgr
          context->flush(context, NULL, 0);
    }
 
+   int64_t last = os_time_get_nano();
+
    for (int i = 0; i < outputs_count; i++) {
       struct etna_ml_tensor *tensor = etna_ml_get_tensor(subgraph, output_idxs[i]);
       struct pipe_resource *res = tensor->resource;
@@ -2062,6 +2130,9 @@ etna_ml_subgraph_read_outputs(struct pipe_context *context, struct pipe_ml_subgr
       if (is_signed[i])
          xor_sign_bit_u8(outputs[i], tensor->size);
    }
+
+   if (profile_enabled())
+      profile_job(context, "read outputs", NULL, &last);
 }
 
 void
