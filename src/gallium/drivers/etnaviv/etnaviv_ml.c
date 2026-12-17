@@ -506,6 +506,73 @@ place_tensors(struct etna_ml_subgraph *subgraph, struct list_head *etna_operatio
    util_dynarray_fini(&places);
 }
 
+/* Can the NN engine and its Stream Processor do this LUT? It is several times
+ * faster than the shader. ETNA_ML_NO_NN_LUT=1 uses the shader. */
+static bool
+lut_on_nn(struct etna_ml_subgraph *subgraph, const struct pipe_ml_operation *poperation,
+          unsigned input_tensor)
+{
+   const struct pipe_tensor *in = poperation->input_tensors[0];
+   const struct pipe_tensor *out = poperation->output_tensors[0];
+   const char *no_nn = getenv("ETNA_ML_NO_NN_LUT");
+
+   return can_copy_tensors(subgraph) &&
+          etna_ml_get_tensor(subgraph, input_tensor)->act_layout == ETNA_ML_LAYOUT_NCHW &&
+          /* The weights grow with the square of the channels. */
+          in->dims[0] == 1 && in->dims[3] > 1 && in->dims[3] <= 512 &&
+          !memcmp(in->dims, out->dims, sizeof(in->dims)) &&
+          !(no_nn && no_nn[0] && strcmp(no_nn, "0") != 0);
+}
+
+/* A LUT is a 1x1 convolution that passes its input through, with the LUT fused
+ * to it. Not a depthwise one: with a LUT that hangs the NPU. */
+static void
+lower_lut_nn(struct etna_ml_subgraph *subgraph, const struct pipe_ml_operation *poperation,
+             struct etna_operation *operation)
+{
+   const struct pipe_tensor *in = poperation->input_tensors[0];
+   unsigned channels = in->dims[3];
+   struct pipe_tensor weights = {
+      .dims = { channels, 1, 1, channels },
+      .scale = 1.0f,
+      .type_size = 1,
+   };
+   struct pipe_tensor bias = {
+      .dims = { channels, 1, 1, 1 },
+      .scale = in->scale,
+      .type_size = 4,
+   };
+   struct pipe_ml_operation conv = {
+      .type = PIPE_ML_OPERATION_TYPE_CONVOLUTION,
+      .input_count = 1,
+      .input_tensors = poperation->input_tensors,
+      .output_count = 1,
+      .output_tensors = poperation->output_tensors,
+   };
+
+   weights.data = calloc(channels, channels);
+   bias.data = calloc(channels, sizeof(int32_t));
+   assert(weights.data && bias.data);
+   for (unsigned c = 0; c < channels; c++)
+      weights.data[c * channels + c] = 1;
+
+   conv.conv.weight_tensor = &weights;
+   conv.conv.bias_tensor = &bias;
+   conv.conv.pointwise = true;
+   conv.conv.stride_x = 1;
+   conv.conv.stride_y = 1;
+   conv.conv.dilation_width_factor = 1;
+   conv.conv.dilation_height_factor = 1;
+   conv.conv.has_lut = true;
+   conv.conv.lut_pre_scale = in->scale;
+   conv.conv.lut_pre_zero_point = in->zero_point + (in->is_signed ? 128 : 0);
+   memcpy(conv.conv.lut_table, poperation->lut.table, sizeof(conv.conv.lut_table));
+
+   etna_ml_lower_convolution(subgraph, &conv, operation);
+   free(weights.data);
+   free(bias.data);
+}
+
 static void
 lower_operations(struct etna_ml_subgraph *subgraph,
                  const struct pipe_ml_operation *poperations,
@@ -793,7 +860,11 @@ lower_operations(struct etna_ml_subgraph *subgraph,
             break;
          }
          case PIPE_ML_OPERATION_TYPE_LUT: {
-            etna_ml_lower_lut(subgraph, poperation, operation);
+            if (lut_on_nn(subgraph, poperation, input_tensors[0])) {
+               ML_DBG("Adding LUT as a convolution.\n");
+               lower_lut_nn(subgraph, poperation, operation);
+            } else
+               etna_ml_lower_lut(subgraph, poperation, operation);
             operation->input_tensors[0] = input_tensors[0];
             operation->output_tensors[0] = poperation->output_tensors[0]->index;
             list_addtail(&operation->link, etna_operations);
