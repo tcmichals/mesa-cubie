@@ -451,7 +451,7 @@ place_tensors(struct etna_ml_subgraph *subgraph, struct list_head *etna_operatio
          struct tensor_place *place = get_place(&places, operation->output_tensors[0]);
          place->placed = true;
          place->parent = operation->input_tensors[0];
-         place->offset = 0;
+         place->offset = operation->bypass_offset;
          break;
       }
       default:
@@ -614,6 +614,8 @@ lower_operations(struct etna_ml_subgraph *subgraph,
 
          if (poperation->type == PIPE_ML_OPERATION_TYPE_CONVOLUTION ||
              poperation->type == PIPE_ML_OPERATION_TYPE_POOLING ||
+             poperation->type == PIPE_ML_OPERATION_TYPE_STRIDED_SLICE ||
+             poperation->type == PIPE_ML_OPERATION_TYPE_RESIZE ||
              poperation->type == PIPE_ML_OPERATION_TYPE_FULLY_CONNECTED ||
              poperation->type == PIPE_ML_OPERATION_TYPE_CONCATENATION ||
              mixed_layouts)
@@ -734,7 +736,33 @@ lower_operations(struct etna_ml_subgraph *subgraph,
             list_addtail(&operation->link, etna_operations);
             break;
          }
+         case PIPE_ML_OPERATION_TYPE_STRIDED_SLICE: {
+            /* Whole channels are contiguous in channels-first data: the output
+             * is a part of the input, without a job. */
+            add_bypass(poperation, input_tensors[0], operation, etna_operations);
+            operation->bypass_offset = poperation->slice.begin[3] *
+                                       poperation->input_tensors[0]->dims[1] *
+                                       poperation->input_tensors[0]->dims[2];
+            break;
+         }
+         case PIPE_ML_OPERATION_TYPE_RESIZE: {
+            etna_ml_lower_resize_2x(subgraph, poperation, operation);
+            operation->input_tensors[0] = input_tensors[0];
+            operation->output_tensors[0] = poperation->output_tensors[0]->index;
+            list_addtail(&operation->link, etna_operations);
+            etna_ml_copy_layout(subgraph, operation->output_tensors[0], operation->input_tensors[0]);
+            break;
+         }
          case PIPE_ML_OPERATION_TYPE_POOLING: {
+            if (poperation->pooling.type == PIPE_ML_POOLING_TYPE_MAX) {
+               etna_ml_lower_max_pool(subgraph, poperation, operation);
+               operation->input_tensors[0] = input_tensors[0];
+               operation->output_tensors[0] = poperation->output_tensors[0]->index;
+               list_addtail(&operation->link, etna_operations);
+               etna_ml_copy_layout(subgraph, operation->output_tensors[0], operation->input_tensors[0]);
+               break;
+            }
+
             /* Average pooling without padding is a depthwise convolution
              * whose weights are all 1/(filter area). */
             struct pipe_tensor *in = poperation->input_tensors[0];
@@ -1065,6 +1093,8 @@ count_tensors(const struct pipe_ml_operation *poperations,
       case PIPE_ML_OPERATION_TYPE_TRANSPOSE:
       case PIPE_ML_OPERATION_TYPE_POOLING:
       case PIPE_ML_OPERATION_TYPE_LUT:
+      case PIPE_ML_OPERATION_TYPE_STRIDED_SLICE:
+      case PIPE_ML_OPERATION_TYPE_RESIZE:
          break;
       default:
          UNREACHABLE("Unsupported ML operation type");
@@ -1147,6 +1177,31 @@ conv_weight_quant_supported(struct etna_screen *screen,
    }
 
    return false;
+}
+
+/* Operations on channels-first data that keep the quantization: done on the
+ * CPU between two NPU jobs, or by placing the output inside the input. That
+ * is much faster than leaving the graph, which needs the data channels-last.
+ * Needs place_tensors(), and no TP cores for the CPU jobs. */
+static bool
+cpu_operation_supported(struct etna_screen *screen, const struct pipe_ml_operation *operation,
+                        const char *off_switch)
+{
+   struct etna_core_info *info = etna_gpu_get_core_info(screen->npu);
+   const struct pipe_tensor *in = operation->input_tensors[0];
+   const struct pipe_tensor *out = operation->output_tensors[0];
+   const char *off = getenv(off_switch);
+
+   return screen->specs.nn_core_version >= 8 &&
+          etna_core_has_feature(info, ETNA_FEATURE_FP_INIMAGE_POST_SCALE) &&
+          info->npu.tp_core_count == 0 &&
+          in->dims[0] == 1 && out->dims[0] == 1 &&
+          in->type_size == 1 && out->type_size == 1 &&
+          in->is_signed == out->is_signed &&
+          in->scale == out->scale && in->zero_point == out->zero_point &&
+          tensor_quantization_supported(operation->input_tensors[0]) &&
+          tensor_quantization_supported(operation->output_tensors[0]) &&
+          !(off && off[0] && strcmp(off, "0") != 0);
 }
 
 bool
@@ -1268,6 +1323,17 @@ etna_ml_operation_supported(struct pipe_ml_device *pdevice,
       case PIPE_ML_OPERATION_TYPE_POOLING: {
          struct pipe_tensor *in = operation->input_tensors[0];
          struct pipe_tensor *out = operation->output_tensors[0];
+
+         if (operation->pooling.type == PIPE_ML_POOLING_TYPE_MAX) {
+            supported = cpu_operation_supported(screen, operation, "ETNA_ML_NO_MAX_POOL") &&
+                        in->dims[3] == out->dims[3] &&
+                        operation->pooling.stride_x == operation->pooling.stride_y &&
+                        operation->pooling.stride_x > 0 &&
+                        operation->pooling.padding_top < operation->pooling.filter_height &&
+                        operation->pooling.padding_left < operation->pooling.filter_width;
+            break;
+         }
+
          bool global = out->dims[1] == 1 && out->dims[2] == 1 &&
                        operation->pooling.filter_height == in->dims[1] &&
                        operation->pooling.filter_width == in->dims[2];
@@ -1329,6 +1395,29 @@ etna_ml_operation_supported(struct pipe_ml_device *pdevice,
       case PIPE_ML_OPERATION_TYPE_LOGISTIC:
          supported = tp_core_count > 0;
          break;
+      case PIPE_ML_OPERATION_TYPE_RESIZE: {
+         struct pipe_tensor *in = operation->input_tensors[0];
+         struct pipe_tensor *out = operation->output_tensors[0];
+
+         supported = cpu_operation_supported(screen, operation, "ETNA_ML_NO_RESIZE") &&
+                     out->dims[1] == 2 * in->dims[1] &&
+                     out->dims[2] == 2 * in->dims[2] &&
+                     out->dims[3] == in->dims[3];
+         break;
+      }
+      case PIPE_ML_OPERATION_TYPE_STRIDED_SLICE: {
+         struct pipe_tensor *in = operation->input_tensors[0];
+
+         /* Only a range of whole channels. */
+         supported = cpu_operation_supported(screen, operation, "ETNA_ML_NO_SLICE");
+         for (unsigned d = 0; d < 4; d++) {
+            supported &= operation->slice.strides[d] == 1;
+            if (d < 3)
+               supported &= operation->slice.begin[d] == 0 &&
+                            operation->slice.end[d] == in->dims[d];
+         }
+         break;
+      }
       case PIPE_ML_OPERATION_TYPE_LUT: {
          struct pipe_tensor *in = operation->input_tensors[0];
          struct pipe_tensor *out = operation->output_tensors[0];

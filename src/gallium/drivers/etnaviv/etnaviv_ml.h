@@ -45,6 +45,8 @@ enum etna_ml_tp_type {
    ETNA_ML_TP_RELU,
    ETNA_ML_TP_ABSOLUTE,
    ETNA_ML_TP_LOGISTIC,
+   ETNA_ML_TP_MAX_POOL, /* CPU only */
+   ETNA_ML_TP_RESIZE_2X, /* CPU only */
 };
 
 enum etna_ml_tensor_layout {
@@ -142,6 +144,9 @@ struct etna_vip_instruction {
       unsigned output_channels;
       unsigned stride;
       unsigned weight_width;
+      unsigned weight_height;
+      unsigned padding_top;
+      unsigned padding_left;
       bool padding_same;
       uint8_t input_zero_point;
       bool output_internal;
@@ -175,6 +180,7 @@ struct etna_operation {
    unsigned stride;
    unsigned padding_top;
    unsigned padding_left;
+   unsigned bypass_offset; /* of the output in the input */
 
    unsigned input_tensors[MAX_TENSORS];
    unsigned input_count;

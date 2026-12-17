@@ -570,6 +570,12 @@ fill_operation(struct teflon_delegate *delegate, TfLiteContext *tf_context, TfLi
       break;
    }
    case kTfLiteBuiltinResizeNearestNeighbor: {
+      TfLiteResizeNearestNeighborParams *params =
+         (TfLiteResizeNearestNeighborParams *)node->builtin_data;
+
+      if (params->align_corners)
+         return false;
+
       operation->type = PIPE_ML_OPERATION_TYPE_RESIZE;
       break;
    }

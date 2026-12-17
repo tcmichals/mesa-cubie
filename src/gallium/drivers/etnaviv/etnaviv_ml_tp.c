@@ -1323,6 +1323,50 @@ create_log_lut_bo(struct etna_ml_subgraph *subgraph,
    return pwl_lut;
 }
 
+static void
+lower_cpu_operation(const struct pipe_ml_operation *poperation, enum etna_ml_tp_type type,
+                    struct etna_operation *operation)
+{
+   const struct pipe_tensor *in = poperation->input_tensors[0];
+   const struct pipe_tensor *out = poperation->output_tensors[0];
+
+   operation->type = ETNA_JOB_TYPE_TP;
+   operation->tp_type = type;
+
+   operation->input_count = 1;
+   operation->input_width = in->dims[1];
+   operation->input_height = in->dims[2];
+   operation->input_channels = in->dims[3];
+   operation->input_tensor_sizes[0] = in->dims[1] * in->dims[2] * in->dims[3];
+
+   operation->output_count = 1;
+   operation->output_width = out->dims[1];
+   operation->output_height = out->dims[2];
+   operation->output_channels = out->dims[3];
+   operation->output_tensor_sizes[0] = out->dims[1] * out->dims[2] * out->dims[3];
+}
+
+void
+etna_ml_lower_max_pool(struct etna_ml_subgraph *subgraph,
+                       const struct pipe_ml_operation *poperation,
+                       struct etna_operation *operation)
+{
+   lower_cpu_operation(poperation, ETNA_ML_TP_MAX_POOL, operation);
+   operation->weight_height = poperation->pooling.filter_height;
+   operation->weight_width = poperation->pooling.filter_width;
+   operation->stride = poperation->pooling.stride_x;
+   operation->padding_top = poperation->pooling.padding_top;
+   operation->padding_left = poperation->pooling.padding_left;
+}
+
+void
+etna_ml_lower_resize_2x(struct etna_ml_subgraph *subgraph,
+                        const struct pipe_ml_operation *poperation,
+                        struct etna_operation *operation)
+{
+   lower_cpu_operation(poperation, ETNA_ML_TP_RESIZE_2X, operation);
+}
+
 void
 etna_ml_compile_operation_tp(struct etna_ml_subgraph *subgraph,
                              const struct etna_operation *operation,
@@ -1350,6 +1394,9 @@ etna_ml_compile_operation_tp(struct etna_ml_subgraph *subgraph,
       instruction->tp_cpu.output_channels = operation->output_channels;
       instruction->tp_cpu.stride = operation->stride;
       instruction->tp_cpu.weight_width = operation->weight_width;
+      instruction->tp_cpu.weight_height = operation->weight_height;
+      instruction->tp_cpu.padding_top = operation->padding_top;
+      instruction->tp_cpu.padding_left = operation->padding_left;
       instruction->tp_cpu.padding_same = operation->padding_same;
       instruction->tp_cpu.input_zero_point = operation->input_zero_point;
       instruction->tp_cpu.output_internal =
@@ -1358,6 +1405,9 @@ etna_ml_compile_operation_tp(struct etna_ml_subgraph *subgraph,
    }
 
    switch (operation->tp_type) {
+   case ETNA_ML_TP_MAX_POOL:
+   case ETNA_ML_TP_RESIZE_2X:
+      UNREACHABLE("Only supported without TP cores");
    case ETNA_ML_TP_TRANSPOSE:
       instruction->configs[0] = create_transpose_config(subgraph, operation);
       break;
@@ -1618,6 +1668,91 @@ etna_ml_tp_cpu_output_size(const struct etna_vip_instruction *operation)
 }
 
 /* The CPU version of a TP job (cores without TP units), on cached memory. */
+static void
+max_rows_u8(uint8_t *dst, const uint8_t *a, const uint8_t *b, unsigned n)
+{
+   unsigned i = 0;
+#if defined(__aarch64__)
+   for (; i + 16 <= n; i += 16)
+      vst1q_u8(dst + i, vmaxq_u8(vld1q_u8(a + i), vld1q_u8(b + i)));
+#endif
+   for (; i < n; i++)
+      dst[i] = MAX2(a[i], b[i]);
+}
+
+/* Channels-first max pooling: the maximum over the rows of each window, then
+ * over its columns. The padding takes no part in it; 0 is the smallest value
+ * of the unsigned data. */
+static void
+max_pool_cpu(const struct etna_vip_instruction *operation, const uint8_t *src, uint8_t *dst)
+{
+   unsigned rows = operation->tp_cpu.input_width, cols = operation->tp_cpu.input_height;
+   unsigned out_rows = operation->tp_cpu.output_width, out_cols = operation->tp_cpu.output_height;
+   unsigned fh = operation->tp_cpu.weight_height, fw = operation->tp_cpu.weight_width;
+   unsigned stride = operation->tp_cpu.stride;
+   unsigned left = operation->tp_cpu.padding_left;
+   int top = operation->tp_cpu.padding_top;
+   unsigned padded = left + cols + fw * stride + 16;
+   uint8_t *line = calloc(2, padded);
+
+   if (!line) {
+      fprintf(stderr, "etnaviv/ml: out of memory in max pooling\n");
+      return;
+   }
+   uint8_t *result = line + padded;
+
+   for (unsigned c = 0; c < operation->tp_cpu.input_channels; c++) {
+      for (unsigned y = 0; y < out_rows; y++) {
+         int first = (int)(y * stride) - top;
+         int last = MIN2(first + (int)fh, (int)rows);
+
+         first = MAX2(first, 0);
+         memcpy(line + left, src + first * cols, cols);
+         for (int r = first + 1; r < last; r++)
+            max_rows_u8(line + left, line + left, src + r * cols, cols);
+
+         unsigned n = (out_cols - 1) * stride + 1;
+         memcpy(result, line, n);
+         for (unsigned i = 1; i < fw; i++)
+            max_rows_u8(result, result, line + i, n);
+
+         if (stride == 1)
+            memcpy(dst, result, out_cols);
+         else
+            for (unsigned x = 0; x < out_cols; x++)
+               dst[x] = result[x * stride];
+         dst += out_cols;
+      }
+      src += rows * cols;
+   }
+
+   free(line);
+}
+
+/* Channels-first 2x nearest neighbour resize. */
+static void
+resize_2x_cpu(const struct etna_vip_instruction *operation, const uint8_t *src, uint8_t *dst)
+{
+   unsigned cols = operation->tp_cpu.input_height;
+   unsigned lines = operation->tp_cpu.input_width * operation->tp_cpu.input_channels;
+
+   for (unsigned y = 0; y < lines; y++) {
+      unsigned x = 0;
+#if defined(__aarch64__)
+      for (; x + 16 <= cols; x += 16) {
+         uint8x16_t v = vld1q_u8(src + x);
+         vst1q_u8(dst + 2 * x, vzip1q_u8(v, v));
+         vst1q_u8(dst + 2 * x + 16, vzip2q_u8(v, v));
+      }
+#endif
+      for (; x < cols; x++)
+         dst[2 * x] = dst[2 * x + 1] = src[x];
+      memcpy(dst + 2 * cols, dst, 2 * cols);
+      src += cols;
+      dst += 4 * cols;
+   }
+}
+
 void
 etna_ml_tp_cpu_run(const struct etna_vip_instruction *operation,
                    const uint8_t *src, uint8_t *dst)
@@ -1704,6 +1839,12 @@ etna_ml_tp_cpu_run(const struct etna_vip_instruction *operation,
       }
       break;
    }
+   case ETNA_ML_TP_MAX_POOL:
+      max_pool_cpu(operation, src, dst);
+      break;
+   case ETNA_ML_TP_RESIZE_2X:
+      resize_2x_cpu(operation, src, dst);
+      break;
    default:
       UNREACHABLE("Unsupported CPU TP fallback operation");
    }

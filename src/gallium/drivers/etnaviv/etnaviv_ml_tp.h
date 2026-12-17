@@ -53,6 +53,16 @@ etna_ml_emit_operation_tp(struct pipe_context *pctx,
                           unsigned idx);
 
 void
+etna_ml_lower_max_pool(struct etna_ml_subgraph *subgraph,
+                       const struct pipe_ml_operation *poperation,
+                       struct etna_operation *operation);
+
+void
+etna_ml_lower_resize_2x(struct etna_ml_subgraph *subgraph,
+                        const struct pipe_ml_operation *poperation,
+                        struct etna_operation *operation);
+
+void
 etna_ml_execute_operation_tp_cpu(struct pipe_context *pctx,
                                  struct etna_vip_instruction *operation);
 
