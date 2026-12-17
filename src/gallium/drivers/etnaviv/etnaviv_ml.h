@@ -168,6 +168,7 @@ struct etna_operation {
    bool pass_through; /* 1x1 convolution that copies its input */
    bool fully_connected;
    bool pooling_first_pixel;
+   unsigned max_pool; /* window of the max pooling behind a stride 2 convolution */
    bool native_stride2; /* HW_V83: the NN engine does the stride itself */
    bool padding_same;
    bool relu;

@@ -1404,7 +1404,8 @@ create_nn_config(struct etna_ml_subgraph *subgraph, const struct etna_operation 
    map->in_image_circular_buf_size = 0x0;
    map->in_image_circular_buf_end_addr_plus_1 = 0xFFFFFFFF >> 6;
    map->in_image_border_mode = 0x0;
-   map->in_image_border_const = operation->input_zero_point;
+   /* The padding must never be the maximum. */
+   map->in_image_border_const = operation->max_pool ? 0 : operation->input_zero_point;
 
    if (has_fp_post_scale &&
        (operation->stride == 1 || operation->pooling_first_pixel || operation->native_stride2)) {
@@ -1507,7 +1508,15 @@ create_nn_config(struct etna_ml_subgraph *subgraph, const struct etna_operation 
    map->out_image_circular_buf_end_addr_plus_1 = 0xFFFFFFFF >> 6;
    map->out_zero_point = operation->output_zero_point;
 
-   if (operation->pooling_first_pixel) {
+   if (operation->max_pool) {
+      /* As in the vendor network binaries: a 3x3 window has an odd size
+       * before the pooling, so that every window is whole. */
+      map->pooling = ETNA_NN_POOLING_MAX;
+      map->pooling_xy_size = operation->max_pool == 3;
+
+      map->out_image_x_size = map->out_image_x_size * 2 + operation->max_pool - 2;
+      map->out_image_y_size = map->out_image_y_size * 2 + operation->max_pool - 2;
+   } else if (operation->pooling_first_pixel) {
       map->pooling = ETNA_NN_POOLING_FIRST_PIXEL;
       map->pooling_xy_size = 0x0;
 

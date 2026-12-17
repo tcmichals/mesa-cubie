@@ -476,6 +476,23 @@ lower_pass_through(struct etna_ml_subgraph *subgraph, unsigned size,
    return true;
 }
 
+/* The NN engine pools 2x2 and 3x3 windows with stride 2. The operation is
+ * already known to be supported on the CPU. ETNA_ML_NO_NN_MAX_POOL=1 keeps it there. */
+static bool
+nn_max_pool_supported(const struct pipe_ml_operation *poperation)
+{
+   const char *off = getenv("ETNA_ML_NO_NN_MAX_POOL");
+   unsigned size = poperation->pooling.filter_width;
+   unsigned width = poperation->output_tensors[0]->dims[1] * 2 + size - 2;
+
+   return !(off && off[0] && strcmp(off, "0") != 0) &&
+          (size == 2 || size == 3) &&
+          width <= 64 && /* wider than one tile is not tested */
+          poperation->pooling.filter_height == size &&
+          poperation->pooling.stride_x == 2 &&
+          poperation->input_tensors[0]->dims[3] > 1;
+}
+
 /* Place input i of the operation at the offset in the parent tensor. A tensor
  * that already has a place is copied right before the operation, and the copy
  * is placed instead. */
@@ -789,7 +806,9 @@ lower_operations(struct etna_ml_subgraph *subgraph,
             break;
          }
          case PIPE_ML_OPERATION_TYPE_POOLING: {
-            if (poperation->pooling.type == PIPE_ML_POOLING_TYPE_MAX) {
+            bool max_pool = poperation->pooling.type == PIPE_ML_POOLING_TYPE_MAX;
+
+            if (max_pool && !nn_max_pool_supported(poperation)) {
                etna_ml_lower_max_pool(subgraph, poperation, operation);
                operation->input_tensors[0] = input_tensors[0];
                operation->output_tensors[0] = poperation->output_tensors[0]->index;
@@ -799,14 +818,16 @@ lower_operations(struct etna_ml_subgraph *subgraph,
             }
 
             /* Average pooling without padding is a depthwise convolution
-             * whose weights are all 1/(filter area). */
+             * whose weights are all 1/(filter area). Max pooling is done
+             * behind one that passes its input through: 3x3 with a 1 in
+             * the middle, because a 1x1 depthwise job hangs the NPU. */
             struct pipe_tensor *in = poperation->input_tensors[0];
-            unsigned fh = poperation->pooling.filter_height;
-            unsigned fw = poperation->pooling.filter_width;
+            unsigned fh = max_pool ? 3 : poperation->pooling.filter_height;
+            unsigned fw = max_pool ? 3 : poperation->pooling.filter_width;
             unsigned channels = in->dims[3];
             struct pipe_tensor weights = {
                .dims = { 1, fh, fw, channels },
-               .scale = 1.0f / (fh * fw),
+               .scale = max_pool ? 1.0f : 1.0f / (fh * fw),
                .type_size = 1,
             };
             struct pipe_tensor bias = {
@@ -821,13 +842,18 @@ lower_operations(struct etna_ml_subgraph *subgraph,
                .output_count = 1,
                .output_tensors = poperation->output_tensors,
             };
-            bool global = poperation->output_tensors[0]->dims[1] == 1 &&
+            bool global = !max_pool &&
+                          poperation->output_tensors[0]->dims[1] == 1 &&
                           poperation->output_tensors[0]->dims[2] == 1;
 
             weights.data = malloc(fh * fw * channels);
             bias.data = calloc(channels, sizeof(int32_t));
             assert(weights.data && bias.data);
             memset(weights.data, 1, fh * fw * channels);
+            if (max_pool) {
+               memset(weights.data, 0, fh * fw * channels);
+               memset(weights.data + 4 * channels, 1, channels);
+            }
 
             conv.conv.weight_tensor = &weights;
             conv.conv.bias_tensor = &bias;
@@ -838,8 +864,17 @@ lower_operations(struct etna_ml_subgraph *subgraph,
             conv.conv.dilation_width_factor = 1;
             conv.conv.dilation_height_factor = 1;
 
-            ML_DBG("Adding average pooling as a depthwise convolution.\n");
+            if (max_pool) {
+               conv.conv.padding_top = poperation->pooling.padding_top + 1;
+               conv.conv.padding_bottom = poperation->pooling.padding_bottom + 1;
+               conv.conv.padding_left = poperation->pooling.padding_left + 1;
+               conv.conv.padding_right = poperation->pooling.padding_right + 1;
+            }
+
+            ML_DBG("Adding pooling as a depthwise convolution.\n");
             etna_ml_lower_convolution(subgraph, &conv, operation);
+            if (max_pool)
+               operation->max_pool = poperation->pooling.filter_width;
             free(weights.data);
             free(bias.data);
             operation->input_tensors[0] = input_tensors[0];
