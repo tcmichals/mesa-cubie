@@ -1562,6 +1562,114 @@ drop_visible_pads(TfLiteContext *tf_context, TfLiteIntArray *supported_nodes,
    return kTfLiteOk;
 }
 
+static bool
+concat_rescale_enabled(void)
+{
+   const char *disabled = getenv("TEFLON_NO_CONCAT_RESCALE");
+
+   return !(disabled && disabled[0] && strcmp(disabled, "0") != 0);
+}
+
+/* Whether tensor t is an output of the model, not just of a partition. */
+static bool
+is_model_output(TfLiteContext *tf_context, const TfLiteIntArray *plan, int t)
+{
+   TfLiteDelegateParams *partitions = NULL;
+   int count = 0;
+
+   /* With all nodes in one partition only the model outputs leave it. */
+   if (tf_context->PreviewDelegatePartitioning(tf_context, plan, &partitions, &count) != kTfLiteOk)
+      return true;
+
+   for (int i = 0; i < count; i++)
+      if (tensor_in_int_array(partitions[i].output_tensors, t))
+         return true;
+
+   return false;
+}
+
+/*
+ * Drivers place the inputs of a CONCATENATION in its output as they are, so all
+ * have to use the quantization of the output. When an input has another one and
+ * comes from a delegated convolution that nothing else reads, let the
+ * convolution write it with the quantization of the output.
+ *
+ * This also holds when the two end up in different partitions: both sides take
+ * the quantization from delegate->tensors.
+ */
+static bool
+check_concat_rescale_support(struct teflon_delegate *delegate, TfLiteContext *tf_context,
+                             TfLiteIntArray *plan, TfLiteNode *node,
+                             TfLiteRegistration *registration, const int *producer_node,
+                             const unsigned *consumer_count, const bool *node_supported)
+{
+   if (registration->builtin_code != kTfLiteBuiltinConcatenation ||
+       !concat_rescale_enabled() || node->outputs->size != 1)
+      return false;
+
+   const TfLiteTensor *out_tf = &tf_context->tensors[node->outputs->data[0]];
+   const struct pipe_tensor *out = &delegate->tensors[node->outputs->data[0]];
+
+   if (!tensor_is_per_tensor_q8(out_tf))
+      return false;
+
+   for (int i = 0; i < node->inputs->size; i++) {
+      int t = node->inputs->data[i];
+      TfLiteNode *conv_node = NULL;
+      TfLiteRegistration *conv_reg = NULL;
+      TfLiteFusedActivation activation;
+
+      if (t < 0 || !tensor_is_per_tensor_q8(&tf_context->tensors[t]) ||
+          tf_context->tensors[t].type != out_tf->type)
+         return false;
+
+      if (delegate->tensors[t].scale == out->scale &&
+          delegate->tensors[t].zero_point == out->zero_point)
+         continue;
+
+      int p = producer_node[t];
+      if (p < 0 || !node_supported[p] || consumer_count[t] != 1)
+         return false;
+
+      if (tf_context->GetNodeAndRegistration(tf_context, plan->data[p], &conv_node,
+                                             &conv_reg) != kTfLiteOk)
+         return false;
+
+      if (conv_reg->builtin_code == kTfLiteBuiltinConv2d)
+         activation = ((TfLiteConvParams *)conv_node->builtin_data)->activation;
+      else if (conv_reg->builtin_code == kTfLiteBuiltinDepthwiseConv2d)
+         activation = ((TfLiteDepthwiseConvParams *)conv_node->builtin_data)->activation;
+      else
+         return false;
+
+      /* ReLU6 relies on the output range to end at 6. */
+      if (activation != kTfLiteActNone && activation != kTfLiteActRelu)
+         return false;
+
+      if (is_model_output(tf_context, plan, t))
+         return false;
+   }
+
+   struct pipe_tensor *saved = malloc(node->inputs->size * sizeof(*saved));
+   assert(saved);
+   for (int i = 0; i < node->inputs->size; i++) {
+      struct pipe_tensor *in = &delegate->tensors[node->inputs->data[i]];
+
+      saved[i] = *in;
+      in->scale = out->scale;
+      in->zero_point = out->zero_point;
+   }
+
+   bool supported = check_op_support((TfLiteDelegate *)delegate, tf_context, node, registration);
+
+   if (!supported)
+      for (int i = node->inputs->size - 1; i >= 0; i--)
+         delegate->tensors[node->inputs->data[i]] = saved[i];
+   free(saved);
+
+   return supported;
+}
+
 static TfLiteStatus
 PrepareDelegate(TfLiteContext *tf_context, TfLiteDelegate *tf_delegate)
 {
@@ -1629,6 +1737,9 @@ PrepareDelegate(TfLiteContext *tf_context, TfLiteDelegate *tf_delegate)
          pad_folded[node_count] = true;
          pad_folded_count++;
       }
+      if (!supported)
+         supported = check_concat_rescale_support(delegate, tf_context, plan, node, registration,
+                                                  producer_node, consumer_count, node_supported);
       node_supported[i] = supported;
 
       teflon_debug("%3d %-15s v%-2d %-11s in:", node_index,
