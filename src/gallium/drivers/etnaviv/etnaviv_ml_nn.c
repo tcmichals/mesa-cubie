@@ -540,6 +540,41 @@ calc_pooling_first_pixel(struct etna_ml_subgraph *subgraph,
    return false;
 }
 
+/*
+ * HW_V83 cores (NN_NATIVE_STRIDE_TWO) run a stride 2 convolution on the
+ * original input and weights, without the space-to-depth reshuffle that
+ * strided_to_normal() needs. Depthwise and 1x1 kernels keep using the
+ * first-pixel pooling.
+ *
+ * ETNA_ML_NO_NATIVE_S2=1 goes back to the reshuffle, for debugging.
+ */
+bool
+etna_ml_conv_native_stride2(struct etna_ml_subgraph *subgraph,
+                            const struct pipe_ml_operation *poperation)
+{
+   struct etna_core_info *info = etna_gpu_get_core_info(subgraph->screen->npu);
+   const struct pipe_tensor *weights = poperation->conv.weight_tensor;
+   const char *disabled = getenv("ETNA_ML_NO_NATIVE_S2");
+
+   if (disabled && disabled[0] && strcmp(disabled, "0") != 0)
+      return false;
+
+   if (subgraph->screen->specs.nn_core_version != 8 ||
+       !etna_core_has_feature(info, ETNA_FEATURE_FP_INIMAGE_POST_SCALE))
+      return false;
+
+   if (poperation->conv.depthwise || poperation->conv.pointwise ||
+       poperation->conv.stride_x != 2 || poperation->conv.stride_y != 2)
+      return false;
+
+   /* The input buffer must hold the rows for a tile that is 2 pixels high. */
+   return weights->dims[1] == weights->dims[2] &&
+          weights->dims[1] >= 2 &&
+          weights->dims[1] < info->npu.nn_input_buffer_depth &&
+          poperation->conv.padding_top <= 8 &&
+          poperation->conv.padding_left <= 8;
+}
+
 static inline uint8_t
 etna_tensor_zero_point(struct pipe_tensor *tensor)
 {
@@ -576,6 +611,7 @@ etna_ml_lower_convolution(struct etna_ml_subgraph *subgraph,
    operation->pointwise = poperation->conv.pointwise;
    operation->relu = poperation->conv.relu;
    operation->pooling_first_pixel = calc_pooling_first_pixel(subgraph, poperation);
+   operation->native_stride2 = etna_ml_conv_native_stride2(subgraph, poperation);
    operation->padding_same = poperation->conv.padding_top > 0 ||
                              poperation->conv.padding_bottom > 0 ||
                              poperation->conv.padding_left > 0 ||
@@ -642,7 +678,7 @@ etna_ml_lower_convolution(struct etna_ml_subgraph *subgraph,
       }
    }
 
-   if (operation->stride > 1 && !operation->pooling_first_pixel)
+   if (operation->stride > 1 && !operation->pooling_first_pixel && !operation->native_stride2)
       strided_to_normal(subgraph, operation);  /* This will already transpose if input_channels > 1 */
    else if (operation->input_channels > 1)
       transpose(subgraph, operation);
@@ -1261,7 +1297,24 @@ create_nn_config(struct etna_ml_subgraph *subgraph, const struct etna_operation 
    map->in_image_border_mode = 0x0;
    map->in_image_border_const = operation->input_zero_point;
 
-   if (operation->padding_same) {
+   if (operation->native_stride2) {
+      /* Two's complement start offset, whose sign is in unused7_2 (x) and
+       * unused7_3 (y): start padding_left/top pixels before the image. */
+      unsigned x_offset = -operation->padding_left;
+      unsigned y_offset = -operation->padding_top;
+
+      map->in_image_x_offset = x_offset & 0x7;
+      map->in_image_x_offset_bit_3 = (x_offset >> 3) & 0x1;
+      map->unused7_2 = (x_offset >> 4) & 0x1;
+      map->in_image_y_offset = y_offset & 0x7;
+      map->in_image_y_offset_bit_3 = (y_offset >> 3) & 0x1;
+      map->unused7_3 = (y_offset >> 4) & 0x1;
+
+      /* Bit 4 (bit 30 of the word) selects stride 2. The vendor network
+       * binaries also set 0xe, on the stride 1 convolutions as well; with
+       * the rest of this descriptor that hangs the NPU. */
+      map->unused9 = 0x10;
+   } else if (operation->padding_same) {
       if (operation->stride == 1 && weight_width > 2) {
 
          if (weight_width < 5) {
@@ -1351,6 +1404,13 @@ create_nn_config(struct etna_ml_subgraph *subgraph, const struct etna_operation 
    } else {
       map->pooling = ETNA_NN_POOLING_NON;
       map->pooling_xy_size = 0x1;
+
+      /* The size is the one before the stride, the line and slice strides
+       * stay those of the output tensor. */
+      if (operation->native_stride2) {
+         map->out_image_x_size *= 2;
+         map->out_image_y_size *= 2;
+      }
    }
 
    unsigned tile_x, tile_y;

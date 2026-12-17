@@ -150,6 +150,9 @@ needs_reshuffle(struct etna_ml_subgraph *subgraph, const struct pipe_ml_operatio
    if (!has_stride)
       return false;
 
+   if (etna_ml_conv_native_stride2(subgraph, poperation))
+      return false;
+
    if (nn_core_version < 8)
       return !(poperation->conv.depthwise && (input_width > 5 || input_width < 3)) && !pointwise;
    else {

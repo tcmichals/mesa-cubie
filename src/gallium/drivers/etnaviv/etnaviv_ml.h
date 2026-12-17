@@ -161,6 +161,7 @@ struct etna_operation {
    bool pointwise;
    bool fully_connected;
    bool pooling_first_pixel;
+   bool native_stride2; /* HW_V83: the NN engine does the stride itself */
    bool padding_same;
    bool relu;
    bool has_sp_lut;

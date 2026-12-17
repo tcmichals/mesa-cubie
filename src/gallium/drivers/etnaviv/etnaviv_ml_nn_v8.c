@@ -131,7 +131,7 @@ etna_ml_calculate_tiling_v8(struct etna_screen *screen, const struct etna_operat
       etna_ml_calc_addition_sizes(&input_width, &input_height, &input_channels,
                                  &output_width, &output_height, &output_channels);
 
-   if (operation->pooling_first_pixel) {
+   if (operation->pooling_first_pixel || operation->native_stride2) {
       output_width *= 2;
       output_height *= 2;
    }
@@ -150,7 +150,7 @@ etna_ml_calculate_tiling_v8(struct etna_screen *screen, const struct etna_operat
    if (operation->stride > 1 && tile_height % 2 > 0)
       tile_height -= 1;
 
-   tile_height = MAX2(tile_height, 1);
+   tile_height = MAX2(tile_height, operation->native_stride2 ? 2 : 1);
 
    superblocks = calc_superblocks(screen, operation, tile_width, tile_height, interleave_mode);
 
@@ -721,7 +721,7 @@ create_bo(struct etna_ml_subgraph *subgraph, const struct etna_operation *operat
  */
 
 #define ETNA_ML_CACHE_MAGIC   0x45544E41u
-#define ETNA_ML_CACHE_VERSION 5u
+#define ETNA_ML_CACHE_VERSION 6u
 
 struct coeff_cache_file_header {
    uint32_t magic;
@@ -803,6 +803,7 @@ coeff_cache_compute_hash(struct etna_ml_subgraph *subgraph,
    coeff_hash_u32(hash, operation->pointwise);
    coeff_hash_u32(hash, operation->fully_connected);
    coeff_hash_u32(hash, operation->pooling_first_pixel);
+   coeff_hash_u32(hash, operation->native_stride2);
    coeff_hash_u32(hash, operation->padding_same);
    coeff_hash_u32(hash, operation->relu);
    coeff_hash_u32(hash, operation->stride);
