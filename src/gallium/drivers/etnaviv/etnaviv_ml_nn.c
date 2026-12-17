@@ -549,17 +549,17 @@ calc_pooling_first_pixel(struct etna_ml_subgraph *subgraph,
  * ETNA_ML_NO_NATIVE_S2=1 goes back to the reshuffle, for debugging.
  */
 bool
-etna_ml_conv_native_stride2(struct etna_ml_subgraph *subgraph,
+etna_ml_conv_native_stride2(struct etna_screen *screen,
                             const struct pipe_ml_operation *poperation)
 {
-   struct etna_core_info *info = etna_gpu_get_core_info(subgraph->screen->npu);
+   struct etna_core_info *info = etna_gpu_get_core_info(screen->npu);
    const struct pipe_tensor *weights = poperation->conv.weight_tensor;
    const char *disabled = getenv("ETNA_ML_NO_NATIVE_S2");
 
    if (disabled && disabled[0] && strcmp(disabled, "0") != 0)
       return false;
 
-   if (subgraph->screen->specs.nn_core_version != 8 ||
+   if (screen->specs.nn_core_version != 8 ||
        !etna_core_has_feature(info, ETNA_FEATURE_FP_INIMAGE_POST_SCALE))
       return false;
 
@@ -573,6 +573,55 @@ etna_ml_conv_native_stride2(struct etna_ml_subgraph *subgraph,
           weights->dims[1] < info->npu.nn_input_buffer_depth &&
           poperation->conv.padding_top <= 8 &&
           poperation->conv.padding_left <= 8;
+}
+
+static bool
+is_same_padding(unsigned input_size, unsigned filter_size, unsigned stride,
+                unsigned before, unsigned after)
+{
+   unsigned total = (DIV_ROUND_UP(input_size, stride) - 1) * stride + filter_size;
+
+   total = total > input_size ? total - input_size : 0;
+
+   return before == total / 2 && after == total - total / 2;
+}
+
+/*
+ * Whether the NN lowering honours the padding of this convolution. No padding
+ * and TFLite's SAME padding always pass. Other amounts (a PAD folded into the
+ * convolution) need the start offset that create_nn_config() programs from
+ * the real padding on HW_V83, which a reshuffled stride does not use.
+ */
+bool
+etna_ml_conv_padding_supported(struct etna_screen *screen,
+                               const struct pipe_ml_operation *poperation)
+{
+   struct etna_core_info *info = etna_gpu_get_core_info(screen->npu);
+   const struct pipe_tensor *input = poperation->input_tensors[0];
+   const struct pipe_tensor *weights = poperation->conv.weight_tensor;
+   unsigned top = poperation->conv.padding_top;
+   unsigned bottom = poperation->conv.padding_bottom;
+   unsigned left = poperation->conv.padding_left;
+   unsigned right = poperation->conv.padding_right;
+
+   if (!top && !bottom && !left && !right)
+      return true;
+
+   if (is_same_padding(input->dims[1], weights->dims[1], poperation->conv.stride_y, top, bottom) &&
+       is_same_padding(input->dims[2], weights->dims[2], poperation->conv.stride_x, left, right))
+      return true;
+
+   if (screen->specs.nn_core_version != 8 ||
+       !etna_core_has_feature(info, ETNA_FEATURE_FP_INIMAGE_POST_SCALE))
+      return false;
+
+   if (top > 8 || left > 8 || poperation->conv.pointwise)
+      return false;
+
+   return poperation->conv.stride_x == poperation->conv.stride_y &&
+          (poperation->conv.stride_x == 1 ||
+           (poperation->conv.stride_x == 2 && poperation->conv.depthwise) ||
+           etna_ml_conv_native_stride2(screen, poperation));
 }
 
 static inline uint8_t
@@ -611,7 +660,7 @@ etna_ml_lower_convolution(struct etna_ml_subgraph *subgraph,
    operation->pointwise = poperation->conv.pointwise;
    operation->relu = poperation->conv.relu;
    operation->pooling_first_pixel = calc_pooling_first_pixel(subgraph, poperation);
-   operation->native_stride2 = etna_ml_conv_native_stride2(subgraph, poperation);
+   operation->native_stride2 = etna_ml_conv_native_stride2(subgraph->screen, poperation);
    operation->padding_same = poperation->conv.padding_top > 0 ||
                              poperation->conv.padding_bottom > 0 ||
                              poperation->conv.padding_left > 0 ||
@@ -1297,9 +1346,11 @@ create_nn_config(struct etna_ml_subgraph *subgraph, const struct etna_operation 
    map->in_image_border_mode = 0x0;
    map->in_image_border_const = operation->input_zero_point;
 
-   if (operation->native_stride2) {
+   if (has_fp_post_scale &&
+       (operation->stride == 1 || operation->pooling_first_pixel || operation->native_stride2)) {
       /* Two's complement start offset, whose sign is in unused7_2 (x) and
-       * unused7_3 (y): start padding_left/top pixels before the image. */
+       * unused7_3 (y): start padding_left/top pixels before the image. The
+       * output size decides how far past the other edges the job reads. */
       unsigned x_offset = -operation->padding_left;
       unsigned y_offset = -operation->padding_top;
 
@@ -1313,7 +1364,8 @@ create_nn_config(struct etna_ml_subgraph *subgraph, const struct etna_operation 
       /* Bit 4 (bit 30 of the word) selects stride 2. The vendor network
        * binaries also set 0xe, on the stride 1 convolutions as well; with
        * the rest of this descriptor that hangs the NPU. */
-      map->unused9 = 0x10;
+      if (operation->native_stride2)
+         map->unused9 = 0x10;
    } else if (operation->padding_same) {
       if (operation->stride == 1 && weight_width > 2) {
 

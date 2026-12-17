@@ -150,7 +150,7 @@ needs_reshuffle(struct etna_ml_subgraph *subgraph, const struct pipe_ml_operatio
    if (!has_stride)
       return false;
 
-   if (etna_ml_conv_native_stride2(subgraph, poperation))
+   if (etna_ml_conv_native_stride2(subgraph->screen, poperation))
       return false;
 
    if (nn_core_version < 8)
@@ -992,6 +992,9 @@ etna_ml_operation_supported(struct pipe_ml_device *pdevice,
              !nn_spatial_dims_supported(output_tensor) ||
              output_tensor->dims[1] * operation->conv.stride_x > 8191 ||
              output_tensor->dims[2] * operation->conv.stride_y > 8191)
+            break;
+
+         if (!etna_ml_conv_padding_supported(screen, operation))
             break;
 
          if (operation->conv.has_lut) {

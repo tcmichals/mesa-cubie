@@ -851,6 +851,101 @@ match_silu_mul_pair(TfLiteContext *tf_context, TfLiteNode *mul_node,
    return true;
 }
 
+static bool
+pad_fold_enabled(void)
+{
+   const char *disabled = getenv("TEFLON_NO_PAD_FOLD");
+
+   return !(disabled && disabled[0] && strcmp(disabled, "0") != 0);
+}
+
+/*
+ * Match PAD (height and width only, at most 3 pixels per side) followed by a
+ * CONV_2D or DEPTHWISE_CONV_2D without padding of its own, as PyTorch exports
+ * have for strided convolutions. The PAD fills with the zero point, like the
+ * padding of the convolution does, so it can become that padding.
+ */
+static bool
+match_pad_conv_pair(TfLiteContext *tf_context,
+                    TfLiteNode *pad_node, TfLiteRegistration *pad_reg,
+                    TfLiteNode *conv_node, TfLiteRegistration *conv_reg)
+{
+   TfLitePadding padding;
+
+   if (!pad_fold_enabled() || pad_reg->builtin_code != kTfLiteBuiltinPad ||
+       pad_node->inputs->size != 2 || pad_node->outputs->size != 1)
+      return false;
+
+   if (conv_reg->builtin_code == kTfLiteBuiltinConv2d && conv_node->builtin_data)
+      padding = ((TfLiteConvParams *)conv_node->builtin_data)->padding;
+   else if (conv_reg->builtin_code == kTfLiteBuiltinDepthwiseConv2d && conv_node->builtin_data)
+      padding = ((TfLiteDepthwiseConvParams *)conv_node->builtin_data)->padding;
+   else
+      return false;
+
+   if (padding != kTfLitePaddingValid || conv_node->inputs->size != 3 ||
+       conv_node->inputs->data[0] != pad_node->outputs->data[0])
+      return false;
+
+   const TfLiteTensor *in = &tf_context->tensors[pad_node->inputs->data[0]];
+   const TfLiteTensor *paddings = &tf_context->tensors[pad_node->inputs->data[1]];
+   const TfLiteTensor *out = &tf_context->tensors[pad_node->outputs->data[0]];
+   const TfLiteTensor *weights = &tf_context->tensors[conv_node->inputs->data[1]];
+
+   if (!tensor_is_per_tensor_q8(in) || !tensor_is_per_tensor_q8(out) ||
+       in->type != out->type || in->dims->size != 4 || in->data.data != NULL ||
+       in->params.scale != out->params.scale ||
+       in->params.zero_point != out->params.zero_point)
+      return false;
+
+   if (paddings->type != kTfLiteInt32 || paddings->allocation_type != kTfLiteMmapRo ||
+       !paddings->data.i32 || paddings->bytes != 8 * sizeof(int32_t) ||
+       !weights->dims || weights->dims->size != 4)
+      return false;
+
+   const int32_t *p = paddings->data.i32;
+   if (p[0] != 0 || p[1] != 0 || p[6] != 0 || p[7] != 0)
+      return false;
+
+   for (int i = 2; i < 6; i++) {
+      int filter_size = weights->dims->data[i / 2];
+      if (p[i] < 0 || p[i] > 3 || p[i] >= filter_size)
+         return false;
+   }
+
+   return true;
+}
+
+/* Make the convolution read the input of the PAD if the driver can do that. */
+static bool
+fold_pad_into_conv(struct teflon_delegate *delegate, TfLiteContext *tf_context,
+                   TfLiteNode *pad_node, struct pipe_ml_operation *conv)
+{
+   const int32_t *p = tf_context->tensors[pad_node->inputs->data[1]].data.i32;
+   struct pipe_tensor *inputs[3] = {
+      &delegate->tensors[pad_node->inputs->data[0]],
+      conv->input_tensors[1],
+      conv->input_tensors[2],
+   };
+   struct pipe_ml_operation cand = *conv;
+
+   assert(conv->input_count == 3);
+   cand.input_tensors = inputs;
+   cand.conv.padding_top = p[2];
+   cand.conv.padding_bottom = p[3];
+   cand.conv.padding_left = p[4];
+   cand.conv.padding_right = p[5];
+
+   if (!delegate->ml_dev->ml_operation_supported(delegate->ml_dev, &cand))
+      return false;
+
+   cand.input_tensors = conv->input_tensors;
+   cand.input_tensors[0] = inputs[0];
+   *conv = cand;
+
+   return true;
+}
+
 static void *
 partition_init(TfLiteContext *tf_context, const char *buffer, size_t length)
 {
@@ -864,9 +959,10 @@ partition_init(TfLiteContext *tf_context, const char *buffer, size_t length)
    bool *removed = calloc(n_nodes, sizeof(*removed));
    int *mul_x = malloc(n_nodes * sizeof(*mul_x));
    int *mul_y = malloc(n_nodes * sizeof(*mul_y));
+   TfLiteNode **conv_pad = calloc(n_nodes, sizeof(*conv_pad));
    long start = 0, end = 0;
 
-   assert(operations && part_prod && part_cons && skip_node && removed && mul_x && mul_y);
+   assert(operations && part_prod && part_cons && skip_node && removed && mul_x && mul_y && conv_pad);
    for (int t = 0; t < tf_context->tensors_size; t++)
       part_prod[t] = -1;
    for (int i = 0; i < n_nodes; i++)
@@ -925,6 +1021,34 @@ partition_init(TfLiteContext *tf_context, const char *buffer, size_t length)
       }
    }
 
+   /* Find the PADs that only feed a convolution of this partition. */
+   for (int i = 0; i < n_nodes; i++) {
+      TfLiteNode *conv_node = NULL, *pad_node = NULL;
+      TfLiteRegistration *conv_reg = NULL, *pad_reg = NULL;
+      tf_context->GetNodeAndRegistration(tf_context, params->nodes_to_replace->data[i],
+                                         &conv_node, &conv_reg);
+      if (conv_node->inputs->size < 1 || conv_node->inputs->data[0] < 0)
+         continue;
+
+      int t = conv_node->inputs->data[0];
+      int prod_i = part_prod[t];
+      if (prod_i < 0 || part_cons[t] != 1 || tensor_in_int_array(params->output_tensors, t))
+         continue;
+
+      tf_context->GetNodeAndRegistration(tf_context, params->nodes_to_replace->data[prod_i],
+                                         &pad_node, &pad_reg);
+      if (!match_pad_conv_pair(tf_context, pad_node, pad_reg, conv_node, conv_reg))
+         continue;
+
+      struct pipe_ml_operation conv = {0};
+      if (fill_supported_operation(delegate, tf_context, conv_node, conv_reg, &conv) &&
+          fold_pad_into_conv(delegate, tf_context, pad_node, &conv)) {
+         conv_pad[i] = pad_node;
+         skip_node[prod_i] = true;
+      }
+      free_operation(&conv);
+   }
+
    unsigned op_count = 0;
    for (int i = 0; i < n_nodes; i++) {
       if (skip_node[i])
@@ -948,8 +1072,11 @@ partition_init(TfLiteContext *tf_context, const char *buffer, size_t length)
          build_silu_lut(op->lut.table, &delegate->tensors[mul_x[i]],
                         &delegate->tensors[mul_y[i]], op->output_tensors[0]);
       } else {
+         struct pipe_ml_operation *op = &operations[op_count++];
          bool ret = fill_supported_operation(delegate, tf_context, delegated_node,
-                                             delegated_node_registration, &operations[op_count++]);
+                                             delegated_node_registration, op);
+         if (ret && conv_pad[i])
+            ret = fold_pad_into_conv(delegate, tf_context, conv_pad[i], op);
          assert(ret);
       }
    }
@@ -1022,6 +1149,7 @@ partition_init(TfLiteContext *tf_context, const char *buffer, size_t length)
    free(removed);
    free(mul_x);
    free(mul_y);
+   free(conv_pad);
 
    if (debug_get_option_debug_teflon() & TEFLON_DEBUG_VERBOSE)
       dump_graph(delegate->tensors, tf_context->tensors_size, operations, op_count);
@@ -1332,6 +1460,73 @@ check_silu_mul_support(struct teflon_delegate *delegate, TfLiteContext *tf_conte
    return false;
 }
 
+static bool
+check_pad_conv_support(struct teflon_delegate *delegate, TfLiteContext *tf_context,
+                       TfLiteIntArray *plan, TfLiteNode *pad_node,
+                       TfLiteRegistration *pad_reg, const int *consumer_node,
+                       const unsigned *consumer_count)
+{
+   struct pipe_ml_operation conv = {0};
+   TfLiteNode *conv_node = NULL;
+   TfLiteRegistration *conv_reg = NULL;
+   bool supported;
+
+   if (pad_reg->builtin_code != kTfLiteBuiltinPad || pad_node->outputs->size != 1)
+      return false;
+
+   int t = pad_node->outputs->data[0];
+   if (t < 0 || consumer_count[t] != 1)
+      return false;
+
+   tf_context->GetNodeAndRegistration(tf_context, plan->data[consumer_node[t]],
+                                      &conv_node, &conv_reg);
+   if (!match_pad_conv_pair(tf_context, pad_node, pad_reg, conv_node, conv_reg))
+      return false;
+
+   supported = fill_supported_operation(delegate, tf_context, conv_node, conv_reg, &conv) &&
+               fold_pad_into_conv(delegate, tf_context, pad_node, &conv);
+   free_operation(&conv);
+
+   return supported;
+}
+
+/*
+ * A PAD that is only supported as part of a convolution cannot produce its own
+ * output. Leave it to the CPU when its tensor is needed outside the partition,
+ * e.g. because it is also an output of the graph.
+ */
+static TfLiteStatus
+drop_visible_pads(TfLiteContext *tf_context, TfLiteIntArray *supported_nodes,
+                  const bool *pad_folded)
+{
+   TfLiteDelegateParams *partitions = NULL;
+   int partition_count = 0;
+   int kept = 0;
+
+   TF_LITE_ENSURE_STATUS(tf_context->PreviewDelegatePartitioning(
+      tf_context, supported_nodes, &partitions, &partition_count));
+
+   for (int i = 0; i < supported_nodes->size; i++) {
+      bool visible = false;
+
+      if (pad_folded[i]) {
+         TfLiteNode *node = NULL;
+         TfLiteRegistration *reg = NULL;
+         TF_LITE_ENSURE_STATUS(tf_context->GetNodeAndRegistration(
+            tf_context, supported_nodes->data[i], &node, &reg));
+
+         for (int j = 0; j < partition_count && !visible; j++)
+            visible = tensor_in_int_array(partitions[j].output_tensors, node->outputs->data[0]);
+      }
+
+      if (!visible)
+         supported_nodes->data[kept++] = supported_nodes->data[i];
+   }
+   supported_nodes->size = kept;
+
+   return kTfLiteOk;
+}
+
 static TfLiteStatus
 PrepareDelegate(TfLiteContext *tf_context, TfLiteDelegate *tf_delegate)
 {
@@ -1349,7 +1544,10 @@ PrepareDelegate(TfLiteContext *tf_context, TfLiteDelegate *tf_delegate)
    int *producer_node = malloc(tf_context->tensors_size * sizeof(*producer_node));
    unsigned *consumer_count = calloc(tf_context->tensors_size, sizeof(*consumer_count));
    bool *node_supported = calloc(plan->size, sizeof(*node_supported));
-   assert(producer_node && consumer_count && node_supported);
+   int *consumer_node = calloc(tf_context->tensors_size, sizeof(*consumer_node));
+   bool *pad_folded = calloc(plan->size, sizeof(*pad_folded)); /* indexed like supported_nodes */
+   unsigned pad_folded_count = 0;
+   assert(producer_node && consumer_count && node_supported && consumer_node && pad_folded);
    for (int t = 0; t < tf_context->tensors_size; t++)
       producer_node[t] = -1;
    for (int p = 0; p < plan->size; p++) {
@@ -1359,8 +1557,10 @@ PrepareDelegate(TfLiteContext *tf_context, TfLiteDelegate *tf_delegate)
          tf_context, plan->data[p], &pnode, &preg));
       for (int j = 0; j < pnode->inputs->size; j++) {
          int t = pnode->inputs->data[j];
-         if (t >= 0)
+         if (t >= 0) {
             consumer_count[t]++;
+            consumer_node[t] = p;
+         }
       }
       for (int j = 0; j < pnode->outputs->size; j++) {
          int t = pnode->outputs->data[j];
@@ -1388,6 +1588,12 @@ PrepareDelegate(TfLiteContext *tf_context, TfLiteDelegate *tf_delegate)
          supported = check_silu_mul_support(delegate, tf_context, plan, i, node,
                                             registration, producer_node,
                                             consumer_count, node_supported);
+      if (!supported && check_pad_conv_support(delegate, tf_context, plan, node, registration,
+                                               consumer_node, consumer_count)) {
+         supported = true;
+         pad_folded[node_count] = true;
+         pad_folded_count++;
+      }
       node_supported[i] = supported;
 
       teflon_debug("%3d %-15s v%-2d %-11s in:", node_index,
@@ -1430,6 +1636,9 @@ PrepareDelegate(TfLiteContext *tf_context, TfLiteDelegate *tf_delegate)
    }
    supported_nodes->size = node_count;
 
+   if (pad_folded_count)
+      TF_LITE_ENSURE_STATUS(drop_visible_pads(tf_context, supported_nodes, pad_folded));
+
    TfLiteRegistration registration;
 
    registration.init = partition_init;
@@ -1454,6 +1663,8 @@ PrepareDelegate(TfLiteContext *tf_context, TfLiteDelegate *tf_delegate)
    free(producer_node);
    free(consumer_count);
    free(node_supported);
+   free(consumer_node);
+   free(pad_folded);
 
    return status;
 }
