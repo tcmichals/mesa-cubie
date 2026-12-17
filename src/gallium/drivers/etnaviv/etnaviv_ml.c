@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
@@ -376,6 +377,104 @@ need_size(struct util_dynarray *places, unsigned idx, unsigned size, bool produc
    place->extent = MAX2(place->extent, size);
 }
 
+/* Split a buffer into channels x height x width for a job that treats every
+ * byte alone, so the real shape does not matter. Four channels measured
+ * fastest on the A733 (2: 41.6, 4: 33.5, 8: 34.6, 16: 36.4 ms for YOLOv8n); the
+ * sizes stay within those of normal layers. */
+static bool
+pass_through_shape(unsigned size, unsigned dims[4])
+{
+   static const unsigned channels[] = { 4, 8, 16, 32, 64, 128, 256, 512 };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(channels); i++) {
+      unsigned c = channels[i];
+
+      if (size % c)
+         continue;
+
+      unsigned area = size / c;
+      for (unsigned h = MIN2((unsigned)sqrt(area), 640); h > 0; h--) {
+         if (area % h)
+            continue;
+         if (area / h > 640)
+            break;
+         dims[0] = 1;
+         dims[1] = h;
+         dims[2] = area / h;
+         dims[3] = c;
+         return true;
+      }
+   }
+
+   return false;
+}
+
+/* A copy or a LUT is a 1x1 convolution that passes its input through, with the
+ * LUT fused to it. It is several times faster than the shader. Not a depthwise
+ * one: with a LUT that hangs the NPU. ETNA_ML_NO_NN_LUT=1 uses the shader. */
+static bool
+lower_pass_through(struct etna_ml_subgraph *subgraph, unsigned size,
+                   const struct pipe_ml_operation *lut, struct etna_operation *operation)
+{
+   const char *no_nn = getenv("ETNA_ML_NO_NN_LUT");
+   struct pipe_tensor in = { .scale = 1.0f, .type_size = 1 };
+
+   if (!can_copy_tensors(subgraph) || (no_nn && no_nn[0] && strcmp(no_nn, "0") != 0))
+      return false;
+
+   if (lut)
+      in = *lut->input_tensors[0];
+   if (!pass_through_shape(size, in.dims))
+      return false;
+
+   struct pipe_tensor out = lut ? *lut->output_tensors[0] : in;
+   struct pipe_tensor *ins[] = { &in }, *outs[] = { &out };
+   unsigned channels = in.dims[3];
+   struct pipe_tensor weights = {
+      .dims = { channels, 1, 1, channels },
+      .scale = 1.0f,
+      .type_size = 1,
+   };
+   struct pipe_tensor bias = {
+      .dims = { channels, 1, 1, 1 },
+      .scale = in.scale,
+      .type_size = 4,
+   };
+   struct pipe_ml_operation conv = {
+      .type = PIPE_ML_OPERATION_TYPE_CONVOLUTION,
+      .input_count = 1,
+      .input_tensors = ins,
+      .output_count = 1,
+      .output_tensors = outs,
+   };
+
+   memcpy(out.dims, in.dims, sizeof(out.dims));
+   weights.data = calloc(channels, channels);
+   bias.data = calloc(channels, sizeof(int32_t));
+   assert(weights.data && bias.data);
+   for (unsigned c = 0; c < channels; c++)
+      weights.data[c * channels + c] = 1;
+
+   conv.conv.weight_tensor = &weights;
+   conv.conv.bias_tensor = &bias;
+   conv.conv.pointwise = true;
+   conv.conv.stride_x = 1;
+   conv.conv.stride_y = 1;
+   conv.conv.dilation_width_factor = 1;
+   conv.conv.dilation_height_factor = 1;
+   if (lut) {
+      conv.conv.has_lut = true;
+      conv.conv.lut_pre_scale = in.scale;
+      conv.conv.lut_pre_zero_point = in.zero_point + (in.is_signed ? 128 : 0);
+      memcpy(conv.conv.lut_table, lut->lut.table, sizeof(conv.conv.lut_table));
+   }
+
+   etna_ml_lower_convolution(subgraph, &conv, operation);
+   free(weights.data);
+   free(bias.data);
+   return true;
+}
+
 /* Place input i of the operation at the offset in the parent tensor. A tensor
  * that already has a place is copied right before the operation, and the copy
  * is placed instead. */
@@ -395,7 +494,8 @@ place_input(struct etna_ml_subgraph *subgraph, struct util_dynarray *places,
 
       assert(copy);
       etna_ml_copy_layout(subgraph, copy_idx, idx);
-      etna_ml_lower_sh_copy(subgraph, size, copy);
+      if (!lower_pass_through(subgraph, size, NULL, copy))
+         etna_ml_lower_sh_copy(subgraph, size, copy);
       copy->input_tensors[0] = idx;
       copy->output_tensors[0] = copy_idx;
       list_addtail(&copy->link, &operation->link);
@@ -505,73 +605,6 @@ place_tensors(struct etna_ml_subgraph *subgraph, struct list_head *etna_operatio
          etna_ml_get_tensor(subgraph, idx)->size = place[idx].size;
 
    util_dynarray_fini(&places);
-}
-
-/* Can the NN engine and its Stream Processor do this LUT? It is several times
- * faster than the shader. ETNA_ML_NO_NN_LUT=1 uses the shader. */
-static bool
-lut_on_nn(struct etna_ml_subgraph *subgraph, const struct pipe_ml_operation *poperation,
-          unsigned input_tensor)
-{
-   const struct pipe_tensor *in = poperation->input_tensors[0];
-   const struct pipe_tensor *out = poperation->output_tensors[0];
-   const char *no_nn = getenv("ETNA_ML_NO_NN_LUT");
-
-   return can_copy_tensors(subgraph) &&
-          etna_ml_get_tensor(subgraph, input_tensor)->act_layout == ETNA_ML_LAYOUT_NCHW &&
-          /* The weights grow with the square of the channels. */
-          in->dims[0] == 1 && in->dims[3] > 1 && in->dims[3] <= 512 &&
-          !memcmp(in->dims, out->dims, sizeof(in->dims)) &&
-          !(no_nn && no_nn[0] && strcmp(no_nn, "0") != 0);
-}
-
-/* A LUT is a 1x1 convolution that passes its input through, with the LUT fused
- * to it. Not a depthwise one: with a LUT that hangs the NPU. */
-static void
-lower_lut_nn(struct etna_ml_subgraph *subgraph, const struct pipe_ml_operation *poperation,
-             struct etna_operation *operation)
-{
-   const struct pipe_tensor *in = poperation->input_tensors[0];
-   unsigned channels = in->dims[3];
-   struct pipe_tensor weights = {
-      .dims = { channels, 1, 1, channels },
-      .scale = 1.0f,
-      .type_size = 1,
-   };
-   struct pipe_tensor bias = {
-      .dims = { channels, 1, 1, 1 },
-      .scale = in->scale,
-      .type_size = 4,
-   };
-   struct pipe_ml_operation conv = {
-      .type = PIPE_ML_OPERATION_TYPE_CONVOLUTION,
-      .input_count = 1,
-      .input_tensors = poperation->input_tensors,
-      .output_count = 1,
-      .output_tensors = poperation->output_tensors,
-   };
-
-   weights.data = calloc(channels, channels);
-   bias.data = calloc(channels, sizeof(int32_t));
-   assert(weights.data && bias.data);
-   for (unsigned c = 0; c < channels; c++)
-      weights.data[c * channels + c] = 1;
-
-   conv.conv.weight_tensor = &weights;
-   conv.conv.bias_tensor = &bias;
-   conv.conv.pointwise = true;
-   conv.conv.stride_x = 1;
-   conv.conv.stride_y = 1;
-   conv.conv.dilation_width_factor = 1;
-   conv.conv.dilation_height_factor = 1;
-   conv.conv.has_lut = true;
-   conv.conv.lut_pre_scale = in->scale;
-   conv.conv.lut_pre_zero_point = in->zero_point + (in->is_signed ? 128 : 0);
-   memcpy(conv.conv.lut_table, poperation->lut.table, sizeof(conv.conv.lut_table));
-
-   etna_ml_lower_convolution(subgraph, &conv, operation);
-   free(weights.data);
-   free(bias.data);
 }
 
 static void
@@ -889,10 +922,10 @@ lower_operations(struct etna_ml_subgraph *subgraph,
             break;
          }
          case PIPE_ML_OPERATION_TYPE_LUT: {
-            if (lut_on_nn(subgraph, poperation, input_tensors[0])) {
-               ML_DBG("Adding LUT as a convolution.\n");
-               lower_lut_nn(subgraph, poperation, operation);
-            } else
+            const unsigned *dims = poperation->input_tensors[0]->dims;
+
+            if (!lower_pass_through(subgraph, dims[0] * dims[1] * dims[2] * dims[3],
+                                    poperation, operation))
                etna_ml_lower_lut(subgraph, poperation, operation);
             operation->input_tensors[0] = input_tensors[0];
             operation->output_tensors[0] = poperation->output_tensors[0]->index;
