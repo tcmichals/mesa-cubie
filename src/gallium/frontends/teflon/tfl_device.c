@@ -1583,6 +1583,101 @@ drop_visible_pads(TfLiteContext *tf_context, TfLiteIntArray *supported_nodes,
 }
 
 static bool
+small_partitions_enabled(void)
+{
+   const char *enabled = getenv("TEFLON_KEEP_SMALL_PARTITIONS");
+
+   return enabled && enabled[0] && strcmp(enabled, "0") != 0;
+}
+
+/*
+ * heavy: the partition has an operation that is expensive on the CPU.
+ * keep: it has to stay on the device. A convolution in another partition may
+ * write the input of a CONCATENATION with the quantization of its output (see
+ * check_concat_rescale_support()), which TFLite's kernel would misread.
+ */
+static void
+inspect_partition(TfLiteContext *tf_context, const TfLiteDelegateParams *partition,
+                  bool *heavy, bool *keep)
+{
+   *heavy = *keep = false;
+
+   for (int i = 0; i < partition->nodes_to_replace->size; i++) {
+      TfLiteNode *node = NULL;
+      TfLiteRegistration *reg = NULL;
+
+      if (tf_context->GetNodeAndRegistration(tf_context, partition->nodes_to_replace->data[i],
+                                             &node, &reg) != kTfLiteOk) {
+         *keep = true;
+         return;
+      }
+
+      switch (reg->builtin_code) {
+      case kTfLiteBuiltinConv2d:
+      case kTfLiteBuiltinDepthwiseConv2d:
+      case kTfLiteBuiltinFullyConnected:
+      case kTfLiteBuiltinAveragePool2d:
+      case kTfLiteBuiltinMaxPool2d:
+      case kTfLiteBuiltinResizeNearestNeighbor:
+         *heavy = *keep = true;
+         break;
+      case kTfLiteBuiltinConcatenation:
+         *keep = true;
+         break;
+      default:
+         break;
+      }
+   }
+}
+
+/*
+ * Every partition copies its inputs to the device and its outputs back. For a
+ * partition with only reshapes, slices, table lookups and the like, as in the
+ * box decoding at the end of YOLOv8, the copies take longer than the operations
+ * do on the CPU. Leave those to TFLite if the model has other partitions that
+ * are worth it. A model with nothing else is delegated as it is.
+ */
+static TfLiteStatus
+drop_small_partitions(TfLiteContext *tf_context, TfLiteIntArray *supported_nodes)
+{
+   TfLiteDelegateParams *partitions = NULL;
+   int partition_count = 0;
+   int heavy_count = 0;
+   int kept = 0;
+
+   TF_LITE_ENSURE_STATUS(tf_context->PreviewDelegatePartitioning(
+      tf_context, supported_nodes, &partitions, &partition_count));
+
+   bool *keep = calloc(MAX2(partition_count, 1), sizeof(*keep));
+   assert(keep);
+   for (int i = 0; i < partition_count; i++) {
+      bool heavy;
+
+      inspect_partition(tf_context, &partitions[i], &heavy, &keep[i]);
+      heavy_count += heavy;
+   }
+
+   if (heavy_count > 0) {
+      for (int i = 0; i < supported_nodes->size; i++) {
+         bool drop = false;
+
+         for (int j = 0; j < partition_count && !drop; j++)
+            drop = !keep[j] && tensor_in_int_array(partitions[j].nodes_to_replace,
+                                                    supported_nodes->data[i]);
+         if (drop)
+            teflon_debug("teflon: node %d left to the CPU (small partition)\n",
+                         supported_nodes->data[i]);
+         else
+            supported_nodes->data[kept++] = supported_nodes->data[i];
+      }
+      supported_nodes->size = kept;
+   }
+
+   free(keep);
+   return kTfLiteOk;
+}
+
+static bool
 concat_rescale_enabled(void)
 {
    const char *disabled = getenv("TEFLON_NO_CONCAT_RESCALE");
@@ -1804,6 +1899,9 @@ PrepareDelegate(TfLiteContext *tf_context, TfLiteDelegate *tf_delegate)
 
    if (pad_folded_count)
       TF_LITE_ENSURE_STATUS(drop_visible_pads(tf_context, supported_nodes, pad_folded));
+
+   if (!small_partitions_enabled())
+      TF_LITE_ENSURE_STATUS(drop_small_partitions(tf_context, supported_nodes));
 
    TfLiteRegistration registration;
 
