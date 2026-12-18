@@ -1641,9 +1641,12 @@ etna_ml_execute_operation_tp_cpu(struct pipe_context *pctx,
    }
    memcpy(src, src_wc, in_size);
 
-   etna_ml_tp_cpu_run(operation, src, dst);
+   /* A resize writes its output once, in order: no need to stage it. */
+   bool direct = operation->tp_type == ETNA_ML_TP_RESIZE_2X;
+   etna_ml_tp_cpu_run(operation, src, direct ? dst_wc : dst);
 
-   memcpy(dst_wc, dst, out_size);
+   if (!direct)
+      memcpy(dst_wc, dst, out_size);
    free(dst);
    free(src);
 
@@ -1680,6 +1683,57 @@ max_rows_u8(uint8_t *dst, const uint8_t *a, const uint8_t *b, unsigned n)
       dst[i] = MAX2(a[i], b[i]);
 }
 
+/* Stride 1 with an output of the input size: all channels in one buffer, each
+ * plane with zero rows and columns around it (as many as the window needs, so
+ * no window reaches into the next plane). The rows of every window, then its
+ * columns, are then a few passes over the whole buffer. With 20x20 planes the
+ * row-by-row version spent its time in calls on 20 bytes. */
+static bool
+max_pool_cpu_s1(const struct etna_vip_instruction *operation, const uint8_t *src, uint8_t *dst)
+{
+   unsigned rows = operation->tp_cpu.input_width, cols = operation->tp_cpu.input_height;
+   unsigned fh = operation->tp_cpu.weight_height, fw = operation->tp_cpu.weight_width;
+   unsigned left = operation->tp_cpu.padding_left;
+   int top = operation->tp_cpu.padding_top;
+   unsigned channels = operation->tp_cpu.input_channels;
+
+   if (operation->tp_cpu.stride != 1 ||
+       operation->tp_cpu.output_width != rows || operation->tp_cpu.output_height != cols ||
+       top < 0 || top >= (int)fh || left >= fw)
+      return false;
+
+   unsigned pw = cols + fw - 1;   /* padded row */
+   unsigned ph = rows + fh - 1;   /* padded plane height */
+   unsigned size = channels * ph * pw;
+   unsigned spare = (fh - 1) * pw + fw + 16;
+   uint8_t *pad = calloc(2, size + spare);
+
+   if (!pad)
+      return false;
+   uint8_t *v = pad + size + spare;
+
+   for (unsigned c = 0; c < channels; c++)
+      for (unsigned y = 0; y < rows; y++)
+         memcpy(pad + (c * ph + top + y) * pw + left, src + (c * rows + y) * cols, cols);
+
+   /* Window rows: v[k] = max of pad[k + i * pw]. */
+   memcpy(v, pad, size);
+   for (unsigned i = 1; i < fh; i++)
+      max_rows_u8(v, v, pad + i * pw, size);
+
+   /* Window columns, back into pad: pad[k] = max of v[k + j]. */
+   memcpy(pad, v, size);
+   for (unsigned j = 1; j < fw; j++)
+      max_rows_u8(pad, pad, v + j, size);
+
+   for (unsigned c = 0; c < channels; c++)
+      for (unsigned y = 0; y < rows; y++)
+         memcpy(dst + (c * rows + y) * cols, pad + (c * ph + y) * pw, cols);
+
+   free(pad);
+   return true;
+}
+
 /* Channels-first max pooling: the maximum over the rows of each window, then
  * over its columns. The padding takes no part in it; 0 is the smallest value
  * of the unsigned data. */
@@ -1692,6 +1746,10 @@ max_pool_cpu(const struct etna_vip_instruction *operation, const uint8_t *src, u
    unsigned stride = operation->tp_cpu.stride;
    unsigned left = operation->tp_cpu.padding_left;
    int top = operation->tp_cpu.padding_top;
+
+   if (max_pool_cpu_s1(operation, src, dst))
+      return;
+
    unsigned padded = left + cols + fw * stride + 16;
    uint8_t *line = calloc(2, padded);
 
@@ -1741,13 +1799,17 @@ resize_2x_cpu(const struct etna_vip_instruction *operation, const uint8_t *src, 
 #if defined(__aarch64__)
       for (; x + 16 <= cols; x += 16) {
          uint8x16_t v = vld1q_u8(src + x);
-         vst1q_u8(dst + 2 * x, vzip1q_u8(v, v));
-         vst1q_u8(dst + 2 * x + 16, vzip2q_u8(v, v));
+         uint8x16_t lo = vzip1q_u8(v, v), hi = vzip2q_u8(v, v);
+         vst1q_u8(dst + 2 * x, lo);
+         vst1q_u8(dst + 2 * x + 16, hi);
+         vst1q_u8(dst + 2 * cols + 2 * x, lo);
+         vst1q_u8(dst + 2 * cols + 2 * x + 16, hi);
       }
 #endif
+      /* Both output rows from the source, never from dst: dst may be
+       * write-combined memory, which is slow to read. */
       for (; x < cols; x++)
-         dst[2 * x] = dst[2 * x + 1] = src[x];
-      memcpy(dst + 2 * cols, dst, 2 * cols);
+         dst[2 * x] = dst[2 * x + 1] = dst[2 * cols + 2 * x] = dst[2 * cols + 2 * x + 1] = src[x];
       src += cols;
       dst += 4 * cols;
    }
