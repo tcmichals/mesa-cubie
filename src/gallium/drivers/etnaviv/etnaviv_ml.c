@@ -1904,7 +1904,20 @@ stage_inputs(struct pipe_context *pctx, struct etna_ml_subgraph *subgraph,
             buf = subgraph->staging.input_bufs[i] = malloc(tensor->size);
             assert(buf);
          }
-         for (unsigned k = 0; k < tensor->size; k++)
+         unsigned k = 0;
+#if defined(__aarch64__)
+         /* The byte loop is not vectorized and took 1.3-1.9 ms for a
+          * 640x640x3 image on a Cortex-A76. */
+         for (; k + 64 <= tensor->size; k += 64) {
+            uint8x16x4_t v = vld1q_u8_x4(src + k);
+            v.val[0] = veorq_u8(v.val[0], vdupq_n_u8(0x80));
+            v.val[1] = veorq_u8(v.val[1], vdupq_n_u8(0x80));
+            v.val[2] = veorq_u8(v.val[2], vdupq_n_u8(0x80));
+            v.val[3] = veorq_u8(v.val[3], vdupq_n_u8(0x80));
+            vst1q_u8_x4(buf + k, v);
+         }
+#endif
+         for (; k < tensor->size; k++)
             buf[k] = src[k] ^ 0x80;
          src = buf;
       }
