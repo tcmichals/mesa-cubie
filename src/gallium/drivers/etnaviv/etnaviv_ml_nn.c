@@ -1196,8 +1196,8 @@ etna_ml_calculate_tiling(struct etna_screen *screen, const struct etna_operation
  * coefficient streams and the biases, but not the SP lookup table behind
  * them; the vendor adds 0xc0 bytes and uses at least 0xa00.
  *
- * The image cache size is an upper bound of the vendor's: a full row of tiles
- * when the image is wider than one tile.
+ * The image cache holds two full rows of tiles (a row is the whole image width
+ * when the image is wider than one tile); one row is not enough, see below.
  *
  * ETNA_ML_V8_CACHE=both|kern|none limits what is cached, for debugging.
  */
@@ -1250,7 +1250,11 @@ plan_sram_cache_v8(struct etna_nn_params *map, const struct etna_operation *oper
 
    image_size = align((image_width + map->kernel_xy_size - 1) *
                       (tile_y + map->kernel_y_size - 1), 16);
-   image_size = align(image_size * map->kernel_z_size, V83_SRAM_CACHE_ALIGN);
+   /* Room for two rows of tiles. With one, about one YOLOv8n invoke in 2000
+    * gave a wrong result (errors in every output scale), also with every job
+    * run alone; with two, none in 24000. Putting the kernel cache first did
+    * not help, so the image cache does not just run over its end. */
+   image_size = 2 * align(image_size * map->kernel_z_size, V83_SRAM_CACHE_ALIGN);
 
    if (operation->has_sp_lut)
       coef_size -= ETNA_ML_V8_SP_LUT_SIZE;
@@ -1744,6 +1748,21 @@ bo_ranges_overlap(const struct etna_ml_bo_range *a, const struct etna_ml_bo_rang
    return a->offset < b_end && b->offset < a_end;
 }
 
+/* Whether the job caches its input image or kernels in VIP SRAM. Every job
+ * uses the same SRAM range, so two of them must not run at the same time. */
+static bool
+nn_job_uses_sram(const struct etna_vip_instruction *instruction)
+{
+   struct etna_bo *bo = instruction->configs[0];
+
+   etna_bo_cpu_prep(bo, DRM_ETNA_PREP_READ);
+   struct etna_nn_params *map = etna_bo_map(bo);
+   bool sram = map->image_caching_mode != SRAM_CACHE_MODE_NO_CACHE ||
+               map->kernel_caching_mode != SRAM_CACHE_MODE_NO_CACHE;
+   etna_bo_cpu_fini(bo);
+   return sram;
+}
+
 /* Whether NN job b must not run before NN job a has finished: b reads what a
  * writes (RAW), or b writes what a reads or writes (WAR, WAW). */
 static bool
@@ -1811,7 +1830,10 @@ or_further6(struct etna_vip_instruction *instruction, uint32_t bits)
  *    before it: the previous job uses address + 0. With
  *    ETNA_MESA_DEBUG=npu_wait_older it keeps the overlap and gets bits 11
  *    and 12 instead (not yet tested on hardware);
- *  - independent jobs keep 0x4.
+ *  - independent jobs keep 0x4, unless one of the two uses the SRAM cache:
+ *    all jobs cache at the same address, and two overlapped jobs with caches
+ *    gave about one wrong YOLOv8n result in 6000 invokes. YOLOv8n is as fast
+ *    without that overlap (25.9 ms).
  *
  * ETNA_MESA_DEBUG=npu_serial (and npu_no_batching) run every job with
  * address + 0; npu_parallel keeps address + 1 on every job with 0x4.
@@ -1849,7 +1871,8 @@ etna_ml_nn_plan_overlap(struct etna_ml_subgraph *subgraph)
          continue;
       }
 
-      if (ops[i - 1].has_sp_lut || ops[i].has_sp_lut) {
+      if (ops[i - 1].has_sp_lut || ops[i].has_sp_lut ||
+          nn_job_uses_sram(&ops[i - 1]) || nn_job_uses_sram(&ops[i])) {
          ops[i - 1].nn_overlap = false;
          started_after_prev[i] = true;
          finished = i - 1;
